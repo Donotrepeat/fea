@@ -1,0 +1,36 @@
+[package]
+name = "fema-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fema"
+path = "src/main.rs"
+
+[dependencies]
+fema-pipeline.workspace = true
+fema-core.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+ctrlc.workspace = true
+console.workspace = true
+indicatif.workspace = true
+tracing-subscriber.workspace = true
+fema-gui = { workspace = true, optional = true }
+
+[dev-dependencies]
+approx.workspace = true
+tempfile.workspace = true
+insta.workspace = true
+assert_cmd.workspace = true
+predicates.workspace = true
+
+[features]
+default = ["gui"]
+gui = ["dep:fema-gui"]
+test-gmsh = []

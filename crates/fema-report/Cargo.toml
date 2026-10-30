@@ -1,0 +1,31 @@
+[package]
+name = "fema-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fema-core.workspace = true
+fema-post.workspace = true
+fema-mesh.workspace = true
+minijinja.workspace = true
+png.workspace = true
+base64.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+typst-as-lib = { workspace = true, optional = true }
+typst-pdf = { workspace = true, optional = true }
+
+[dev-dependencies]
+approx.workspace = true
+tempfile.workspace = true
+insta.workspace = true
+
+[features]
+default = ["pdf"]
+pdf = ["dep:typst-as-lib", "dep:typst-pdf"]

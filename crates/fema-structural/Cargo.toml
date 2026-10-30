@@ -1,0 +1,24 @@
+[package]
+name = "fema-structural"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fema-core.workspace = true
+fema-fem.workspace = true
+fema-post.workspace = true
+nalgebra.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+tempfile.workspace = true
+insta.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "fema-geometry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fema-core.workspace = true
+stl_io.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+tempfile.workspace = true
+insta.workspace = true
+
+[features]
+test-gmsh = []

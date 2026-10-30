@@ -1,0 +1,27 @@
+[package]
+name = "fema-cfd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fema-core.workspace = true
+fema-geometry.workspace = true
+fema-post.workspace = true
+regex.workspace = true
+stl_io.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+tempfile.workspace = true
+insta.workspace = true
+
+[features]
+test-openfoam = []
