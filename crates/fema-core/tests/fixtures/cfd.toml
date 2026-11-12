@@ -1,0 +1,27 @@
+[case]
+name = "enclosure_drag"
+analysis = "cfd.incompressible.steady"
+[geometry]
+file = "enclosure.step"
+[cfd]
+type = "external"
+turbulence = "kOmegaSST"
+fluid = "air"
+[cfd.domain]
+upstream = 1.0
+downstream = 3.0
+lateral = 1.0
+[cfd.mesh]
+background_size = 0.05
+surface_level = [3, 4]
+layers = 5
+expansion_ratio = 1.2
+[[bc]]
+type = "velocity_inlet"
+velocity = [10.0, 0.0, 0.0]
+[[bc]]
+type = "pressure_outlet"
+pressure = 0.0
+[solver]
+iterations = 1000
+processes = 8

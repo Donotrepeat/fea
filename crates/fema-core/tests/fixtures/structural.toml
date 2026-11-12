@@ -1,0 +1,40 @@
+[case]
+name = "bracket_static"
+analysis = "structural.static"
+[geometry]
+file = "bracket.step"
+[mesh]
+size = 0.002
+order = 2
+[[mesh.refine]]
+group = "fillet"
+size = 0.0005
+[groups]
+body = { volumes = [1] }
+mount_holes = { faces = [12, 13] }
+top_face = { faces = [4] }
+bolt_face = { faces = [7] }
+fillet = { faces = [9] }
+[[material]]
+name = "Al6061-T6"
+groups = ["body"]
+[[bc]]
+type = "fixed"
+group = "mount_holes"
+[[load]]
+type = "force"
+group = "top_face"
+vector = [0.0, 0.0, -500.0]
+[[load]]
+type = "remote"
+group = "bolt_face"
+point = [0.05, 0.0, 0.02]
+force = [100.0, 0.0, 0.0]
+moment = [0.0, 5.0, 0.0]
+coupling = "distributing"
+[[load]]
+type = "gravity"
+vector = [0.0, 0.0, -9.81]
+[output]
+vtk = true
+report = ["html", "pdf"]

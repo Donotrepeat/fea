@@ -1,0 +1,42 @@
+---
+source: crates/fema-cfd/src/foam_dict.rs
+assertion_line: 424
+expression: "foam_file(\"volScalarField\", \"p\", Some(\"0\"), &body)"
+---
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  v2312                                 |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    location    "0";
+    object      p;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+application simpleFoam;
+description "representative dictionary";
+iterations 1000;
+tolerance 1.0e-06;
+runTimeModifiable true;
+velocity (1 0 0.5);
+levels (1 2);
+directions ((1 0 0) (0 1 0));
+grading simpleGrading (1 1 1);
+nested
+{
+    word value;
+    disabled false;
+    deeper
+    {
+        number 2.5;
+    }
+}
+
+// ************************************************************************* //

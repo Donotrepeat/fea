@@ -31,3 +31,10 @@ pub mod static_solve;
 pub mod stiffness;
 
 pub mod supports;
+
+pub use constitutive::{
+    ElasticityTable, ElementMaterials, ResolvedMaterial, Voigt6, d_of_material, isotropic_d,
+    orthotropic_d, rotate_d, tensor_to_voigt_stress, voigt_stress_to_tensor,
+};
+
+pub use error::StructuralError;

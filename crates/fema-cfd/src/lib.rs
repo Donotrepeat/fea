@@ -35,3 +35,7 @@ pub mod stl_export;
 pub mod system;
 
 pub mod turbulence;
+
+pub use turbulence::InletTurbulence;
+
+pub use env::{OpenfoamEnv, check_version, discover, openfoam_version, parse_esi_version, run_cmd};

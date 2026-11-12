@@ -1,1 +1,222 @@
-# filled by M2-10
+# Built-in material library, embedded into the binary via include_str!.
+#
+# Format: one [[material]] table per entry, exactly like the user file
+# (~/.config/fema/materials.toml); see contracts §4.1. All built-ins are
+# isotropic — orthotropic definitions are user territory.
+#
+# Values are room-temperature typicals from standard handbooks and datasheets
+# (sources noted per entry: Ashby 2011 = "Materials Selection in Mechanical
+# Design", MatWeb = typical datasheet values, EOS PA2200 = SLS powder
+# datasheet). They are representative, not guaranteed: override entries in
+# ~/.config/fema/materials.toml when precision matters.
+#
+# Units (contracts §4.1): E / yield / ultimate [Pa], ρ [kg/m³],
+# k [W/(m·K)], cp [J/(kg·K)], emissivity in [0, 1].
+#
+# Document order = `BUILTIN_NAMES` order in library.rs (used by
+# `fema materials list`); keep the two in sync.
+
+# --- metals -----------------------------------------------------------------
+
+[[material]]
+name = "Steel"
+description = "Structural steel S355 (typical)"
+model = "isotropic"
+density = 7850.0          # Ashby 2011
+youngs_modulus = 210e9    # Pa; 200-210 GPa (Ashby 2011)
+poisson_ratio = 0.3
+yield_strength = 355e6    # S355 min yield (EN 10025)
+ultimate_strength = 510e6 # typical UTS 470-630 MPa
+conductivity = 45.0       # Ashby 2011
+specific_heat = 490.0     # Ashby 2011
+emissivity = 0.7          # oxidized / mill-scale surface (polished ~0.1)
+
+[[material]]
+name = "StainlessSteel304"
+description = "Stainless steel 304, annealed (typical)"
+model = "isotropic"
+density = 8000.0          # MatWeb
+youngs_modulus = 195e9    # Pa; MatWeb 193-200 GPa
+poisson_ratio = 0.29
+yield_strength = 215e6    # annealed typical (MatWeb; ASTM A240 min 205)
+ultimate_strength = 600e6 # annealed typical (ASTM A240 min 515)
+conductivity = 16.2       # MatWeb
+specific_heat = 500.0     # MatWeb
+emissivity = 0.3          # lightly oxidized surface (polished ~0.1)
+
+[[material]]
+name = "Al6061-T6"
+description = "Aluminium 6061-T6 (typical)"
+model = "isotropic"
+density = 2700.0          # MatWeb
+youngs_modulus = 68.9e9   # MatWeb
+poisson_ratio = 0.33
+yield_strength = 276e6    # MatWeb
+ultimate_strength = 310e6 # MatWeb
+conductivity = 167.0      # MatWeb
+specific_heat = 896.0     # MatWeb
+emissivity = 0.1          # bare, lightly oxidized surface
+
+[[material]]
+name = "Al7075-T6"
+description = "Aluminium 7075-T6 (typical)"
+model = "isotropic"
+density = 2810.0          # MatWeb
+youngs_modulus = 71.7e9   # MatWeb
+poisson_ratio = 0.33
+yield_strength = 503e6    # MatWeb
+ultimate_strength = 572e6 # MatWeb
+conductivity = 130.0      # MatWeb
+specific_heat = 960.0     # MatWeb
+emissivity = 0.1          # bare, lightly oxidized surface
+
+[[material]]
+name = "Copper"
+description = "Copper C11000, annealed (typical)"
+model = "isotropic"
+density = 8930.0          # MatWeb
+youngs_modulus = 117e9    # Pa; MatWeb 115-128 GPa
+poisson_ratio = 0.34
+yield_strength = 69e6     # annealed, typical (Callister 2018; hard-drawn is far higher)
+ultimate_strength = 220e6 # annealed (MatWeb)
+conductivity = 390.0      # annealed (Ashby 2011: 385-400)
+specific_heat = 385.0     # Ashby 2011
+emissivity = 0.6          # oxidized surface (polished ~0.03)
+
+[[material]]
+name = "Ti6Al4V"
+description = "Titanium alloy Ti-6Al-4V, grade 5 (typical)"
+model = "isotropic"
+density = 4430.0          # MatWeb
+youngs_modulus = 114e9    # Pa; MatWeb 113.8 GPa
+poisson_ratio = 0.34
+yield_strength = 880e6    # MatWeb typical (min spec 830)
+ultimate_strength = 950e6 # MatWeb typical (min spec 900)
+conductivity = 6.7        # MatWeb
+specific_heat = 560.0     # MatWeb
+emissivity = 0.3          # lightly oxidized surface (polished ~0.2)
+
+[[material]]
+name = "CastIron"
+description = "Grey cast iron, class 30 (typical)"
+model = "isotropic"
+density = 7200.0          # MatWeb class 30
+youngs_modulus = 100e9    # Pa; 80-138 GPa, depends on graphite flake structure (Ashby 2011)
+poisson_ratio = 0.26
+# Grey iron is brittle: it has no defined yield strength. Set equal to the
+# tensile strength so safety-factor reporting uses the correct brittle limit.
+yield_strength = 210e6
+ultimate_strength = 210e6 # class 30 ~ 30 ksi tensile (ASTM A48)
+conductivity = 46.0       # 30-60 W/(m·K) depending on class (Ashby 2011)
+specific_heat = 500.0     # Ashby 2011
+emissivity = 0.8          # as-cast / oxidized surface
+
+[[material]]
+name = "Brass"
+description = "Brass C26000, annealed (typical)"
+model = "isotropic"
+density = 8530.0          # MatWeb
+youngs_modulus = 110e9    # Pa; MatWeb 100-110 GPa
+poisson_ratio = 0.34
+yield_strength = 105e6    # annealed (MatWeb; half-hard ~240)
+ultimate_strength = 315e6 # annealed (MatWeb)
+conductivity = 120.0      # MatWeb
+specific_heat = 375.0     # MatWeb
+emissivity = 0.1          # polished surface
+
+# --- brittle non-metal ------------------------------------------------------
+
+[[material]]
+name = "Glass"
+description = "Soda-lime glass, annealed (typical)"
+model = "isotropic"
+density = 2500.0        # 2.48-2.52 (Ashby 2011)
+youngs_modulus = 70e9   # Pa; 69-72 GPa (Ashby 2011)
+poisson_ratio = 0.22
+# Brittle: no yield. The tensile strength is strongly surface-flaw dependent
+# (typical annealed value 30-50 MPa).
+ultimate_strength = 40e6
+conductivity = 1.0      # Ashby 2011
+specific_heat = 840.0   # Ashby 2011
+emissivity = 0.9        # typical glass surface
+
+# --- polymers ---------------------------------------------------------------
+# Emissivity of typical polymer surfaces is ~0.9 in the IR; cited per entry.
+
+[[material]]
+name = "Polycarbonate"
+description = "Polycarbonate, unfilled (typical)"
+model = "isotropic"
+density = 1200.0        # MatWeb
+youngs_modulus = 2.4e9  # Pa; MatWeb 2.0-2.6 GPa
+poisson_ratio = 0.37
+yield_strength = 62e6   # MatWeb tensile at yield
+ultimate_strength = 65e6 # MatWeb tensile at break
+conductivity = 0.2      # MatWeb
+specific_heat = 1250.0  # MatWeb
+emissivity = 0.9        # typical polymer surface
+
+[[material]]
+name = "PEEK"
+description = "PEEK, unfilled (typical)"
+model = "isotropic"
+density = 1300.0        # Victrex 450G
+youngs_modulus = 3.6e9  # Pa; 3.6-4.0 GPa (Victrex 450G)
+poisson_ratio = 0.38
+yield_strength = 97e6   # Victrex 450G
+ultimate_strength = 100e6 # Victrex 450G tensile strength
+conductivity = 0.25     # Victrex 450G
+specific_heat = 1340.0  # Victrex 450G
+emissivity = 0.9        # typical polymer surface
+
+[[material]]
+name = "PLA"
+description = "Polylactic acid, FDM filament (typical)"
+model = "isotropic"
+density = 1240.0        # MatWeb
+youngs_modulus = 3.5e9  # Pa; 2.7-3.6 GPa (MatWeb)
+poisson_ratio = 0.36
+yield_strength = 50e6   # ~50 MPa tensile at yield (typical filament-grade PLA)
+ultimate_strength = 60e6
+conductivity = 0.13     # 0.12-0.13 (typical datasheets)
+specific_heat = 1250.0  # typical datasheets
+emissivity = 0.9        # typical polymer surface
+
+[[material]]
+name = "PETG"
+description = "PETG, FDM filament (typical)"
+model = "isotropic"
+density = 1270.0        # MatWeb
+youngs_modulus = 2.1e9  # Pa; 2.0-2.1 GPa (MatWeb)
+poisson_ratio = 0.38
+yield_strength = 53e6   # tensile at yield (typical datasheets)
+ultimate_strength = 57e6
+conductivity = 0.2      # 0.19-0.2 (typical datasheets)
+specific_heat = 1200.0  # typical datasheets
+emissivity = 0.9        # typical polymer surface
+
+[[material]]
+name = "ABS"
+description = "ABS, injection-moulded (typical)"
+model = "isotropic"
+density = 1050.0        # MatWeb
+youngs_modulus = 2.3e9  # Pa; 2.2-2.5 GPa (MatWeb)
+poisson_ratio = 0.35
+yield_strength = 45e6   # tensile at yield (MatWeb typical 43-48)
+ultimate_strength = 50e6
+conductivity = 0.15     # MatWeb 0.14-0.18
+specific_heat = 1250.0  # MatWeb
+emissivity = 0.9        # typical polymer surface
+
+[[material]]
+name = "NylonPA12"
+description = "Nylon PA12, laser-sintered SLS part (typical)"
+model = "isotropic"
+density = 930.0         # sintered part density ~0.93 g/cm³ (EOS PA2200)
+youngs_modulus = 1.7e9  # Pa; tensile modulus (EOS PA2200)
+poisson_ratio = 0.36
+yield_strength = 45e6   # tensile at yield (EOS PA2200 ~45-48)
+ultimate_strength = 48e6 # tensile strength (EOS PA2200)
+conductivity = 0.25     # 0.22-0.26 (EOS PA2200)
+specific_heat = 1600.0  # EOS PA2200
+emissivity = 0.9        # typical polymer surface

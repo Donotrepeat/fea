@@ -9,3 +9,8 @@ pub mod model;
 pub mod msh;
 
 pub mod stl;
+
+pub use msh::{
+    MshElementBlock, MshEntities, MshError, MshFile, nodes_per_element, parse_msh, read_msh,
+    write_msh_tet10,
+};

@@ -1,0 +1,32 @@
+[case]
+name = "heatsink_transient"
+analysis = "thermal.transient"
+[geometry]
+file = "heatsink.step"
+[mesh]
+size = 0.001
+[[material]]
+name = "Al6061-T6"
+groups = ["body"]
+[[bc]]
+type = "convection"
+group = "fins"
+h = 15.0
+ambient = 293.15
+[[bc]]
+type = "radiation"
+group = "fins"
+emissivity = 0.85
+ambient = 293.15
+[[load]]
+type = "surface_heat"
+group = "chip_contact"
+power = 10.0
+[time]
+initial_temperature = 293.15
+end = 600.0
+step = 1.0
+scheme = "backward_euler"
+[[probe]]
+name = "fin_tip"
+point = [0.0, 0.0, 0.04]

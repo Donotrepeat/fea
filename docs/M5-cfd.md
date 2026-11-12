@@ -172,7 +172,7 @@ D10 (ESI v2312+) and D11 (geometry limits) constrain everything.
 
 ### M5-06 — checkMesh log parser
 - **Milestone / Crate:** M5 / fema-cfd
-- **Depends on:** M0-03
+- **Depends on:** M0-03, M0-15
 - **Size:** S
 - **Goal:** Parse `checkMesh` output into `CheckMeshSummary` (contracts §12.3).
 - **Context:** checkMesh prints: "Mesh stats: cells: N … faces: … points: …",
@@ -391,7 +391,7 @@ D10 (ESI v2312+) and D11 (geometry limits) constrain everything.
 
 ### M5-12 — postProcessing .dat parsers
 - **Milestone / Crate:** M5 / fema-cfd
-- **Depends on:** M0-03
+- **Depends on:** M0-03, M0-15
 - **Size:** S
 - **Goal:** Parse function-object outputs: `postProcessing/forces/…/forces.dat`,
   `yPlus.dat`, `fieldMinMax.dat`, `residuals.dat` (spec §8.5).

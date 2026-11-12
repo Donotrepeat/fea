@@ -19,6 +19,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
+fema-testkit.workspace = true
 tempfile.workspace = true
 insta.workspace = true
 
