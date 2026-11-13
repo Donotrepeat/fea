@@ -220,6 +220,64 @@ fn unknown_analysis_lists_valid_variants() {
     );
 }
 
+#[test]
+fn misspelled_material_group_key_is_rejected() {
+    // `group` instead of `groups` used to be dropped silently: the material
+    // then had an empty `groups` list, i.e. the implicit "all" volume group,
+    // and was applied to every volume.
+    let err = Case::from_toml_str(
+        "[case]\nname = \"t\"\nanalysis = \"structural.static\"\n\
+         [geometry]\nfile = \"b.step\"\n\
+         [[material]]\nname = \"Al6061-T6\"\ngroup = [\"body\"]\n",
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("group"),
+        "message should mention the key: {msg}"
+    );
+    assert!(
+        msg.contains("Al6061-T6"),
+        "message should name the material: {msg}"
+    );
+}
+
+#[test]
+fn misspelled_material_orientation_key_is_rejected() {
+    let err = Case::from_toml_str(
+        "[case]\nname = \"t\"\nanalysis = \"structural.static\"\n\
+         [geometry]\nfile = \"b.step\"\n\
+         [[material]]\nname = \"Al6061-T6\"\n\
+         orientaton = { axis1 = [1.0, 0.0, 0.0], axis2 = [0.0, 1.0, 0.0] }\n",
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("orientaton"),
+        "message should mention the key: {msg}"
+    );
+    assert!(
+        msg.contains("Al6061-T6"),
+        "message should name the material: {msg}"
+    );
+}
+
+#[test]
+fn inline_material_definition_still_parses() {
+    // A valid inline definition (model + properties) must keep working.
+    let case = Case::from_toml_str(
+        "[case]\nname = \"t\"\nanalysis = \"structural.static\"\n\
+         [geometry]\nfile = \"b.step\"\n\
+         [[material]]\nname = \"Inline\"\nmodel = \"isotropic\"\n\
+         youngs_modulus = 210e9\npoisson_ratio = 0.3\ndensity = 7850.0\n",
+    )
+    .expect("a valid inline material must parse");
+    assert_eq!(case.materials.len(), 1);
+    assert_eq!(case.materials[0].name, "Inline");
+    assert_eq!(case.materials[0].properties.youngs_modulus, Some(210e9));
+    assert_eq!(case.materials[0].properties.poisson_ratio, Some(0.3));
+}
+
 // --- LoadedCase ---
 
 #[test]

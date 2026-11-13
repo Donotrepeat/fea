@@ -5,9 +5,14 @@
 //! accepted for reading; writing is binary only (it is what gmsh consumes).
 //!
 //! Vertex merging: `stl_io` already merges bit-identical vertices. On top of
-//! that, vertices closer than `1e-9 · bbox_diagonal` are merged by quantising
-//! coordinates to a grid in a `HashMap`, which repairs CAD exports whose
-//! shared corners differ by one float round-trip.
+//! that, vertices closer than `1e-7 · bbox_diagonal` are merged, which
+//! repairs CAD exports whose shared corners differ by one float round-trip
+//! (the STL format stores `f32`, whose unit in the last place is about
+//! `6e-8` relative). The merge is distance-bounded: the vertices are bucketed
+//! into a grid of that tolerance and every point is compared against the
+//! points of the 27 neighbouring cells, so points that straddle a cell
+//! boundary are merged as well. The tolerance is purely proportional to the
+//! bounding-box diagonal; there is no absolute floor.
 //!
 //! Watertightness: an undirected edge must be used by exactly two triangles
 //! (`open` = used once, `nonmanifold` = used 3+ times) and consistent
@@ -66,10 +71,13 @@ pub struct StlReport {
 ///
 /// Vertices closer than the merge tolerance (see module docs) are merged;
 /// indices are remapped accordingly. Triangle orientation is left untouched.
+/// An STL file without a single triangle is rejected: it carries no geometry
+/// and would slip through the watertightness check as an empty, "closed"
+/// mesh.
 ///
 /// # Errors
 /// [`GeometryError::FileNotFound`] if the file is missing,
-/// [`GeometryError::StlParse`] if it is not a valid STL,
+/// [`GeometryError::StlParse`] if it is not a valid STL or has no triangles,
 /// [`GeometryError::Io`] on read errors.
 pub fn read_stl(path: &Path) -> Result<StlMesh, GeometryError> {
     let file = match File::open(path) {
@@ -85,11 +93,27 @@ pub fn read_stl(path: &Path) -> Result<StlMesh, GeometryError> {
         message: err.to_string(),
     })?;
 
+    if mesh.faces.is_empty() {
+        return Err(GeometryError::StlParse {
+            path: path.to_owned(),
+            message: "the STL file has no triangles".to_owned(),
+        });
+    }
+
     let vertices: Vec<Vec3> = mesh
         .vertices
         .iter()
         .map(|v| [f64::from(v.0[0]), f64::from(v.0[1]), f64::from(v.0[2])])
         .collect();
+    if vertices.len() > u32::MAX as usize {
+        return Err(GeometryError::StlParse {
+            path: path.to_owned(),
+            message: format!(
+                "the STL file has {} vertices, more than the u32 index space allows",
+                vertices.len()
+            ),
+        });
+    }
     let mut tris: Vec<[u32; 3]> = Vec::with_capacity(mesh.faces.len());
     for face in &mesh.faces {
         tris.push([
@@ -119,12 +143,27 @@ fn index32(index: usize, path: &Path) -> Result<u32, GeometryError> {
     })
 }
 
-/// Merges vertices within `1e-9 · bbox_diagonal` by grid quantisation,
-/// returning the compacted vertex list and re-indexed triangles.
+/// Relative merge tolerance: a bit above one `f32` unit in the last place, so
+/// that corners which survived a float round-trip through an STL file are
+/// merged while genuinely distinct vertices are not.
+const MERGE_REL_TOLERANCE: f64 = 1e-7;
+
+/// Merges vertices that lie within `MERGE_REL_TOLERANCE · bbox_diagonal` of
+/// each other, returning the compacted vertex list and re-indexed triangles.
+///
+/// The merge is distance-bounded, not cell-bounded: the vertices are bucketed
+/// into a grid whose cells have the tolerance's size and every point is
+/// compared against the points of the 27 neighbouring cells. Points that
+/// straddle a cell boundary are therefore merged as well, while two points
+/// that are farther apart than the tolerance never are.
 fn merge_nearby_vertices(vertices: &[Vec3], tris: &[[u32; 3]]) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let bbox = Aabb::from_points(vertices.iter());
-    let cell = 1e-9 * bbox.diagonal().max(1.0);
-    let quantise = |p: Vec3| -> [i64; 3] {
+    let tolerance = MERGE_REL_TOLERANCE * bbox.diagonal();
+    // A degenerate model (all points identical) has a zero-length diagonal;
+    // the grid then falls back to a unit cell and only exactly equal points
+    // are merged.
+    let cell = if tolerance > 0.0 { tolerance } else { 1.0 };
+    let cell_of = |p: Vec3| -> [i64; 3] {
         let mut key = [0i64; 3];
         for (axis, key) in key.iter_mut().enumerate() {
             *key = ((p[axis] - bbox.min[axis]) / cell).floor() as i64;
@@ -132,16 +171,43 @@ fn merge_nearby_vertices(vertices: &[Vec3], tris: &[[u32; 3]]) -> (Vec<Vec3>, Ve
         key
     };
 
-    let mut cell_to_index: HashMap<[i64; 3], u32> = HashMap::new();
-    let mut remap = vec![0u32; vertices.len()];
+    // Representatives of the cells seen so far, and the vertex each of them
+    // stands for.
+    let mut cell_vertices: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
     let mut merged: Vec<Vec3> = Vec::new();
-    for (i, &p) in vertices.iter().enumerate() {
-        let index = cell_to_index.entry(quantise(p)).or_insert_with(|| {
-            merged.push(p);
-            u32::try_from(merged.len() - 1).expect("internal invariant: vertex count fits u32")
-        });
-        remap[i] = *index;
+    let mut remap = vec![0u32; vertices.len()];
+
+    for (index, &point) in vertices.iter().enumerate() {
+        let key = cell_of(point);
+        let mut closest: Option<(f64, u32)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let neighbour = [key[0] + dx, key[1] + dy, key[2] + dz];
+                    let Some(candidates) = cell_vertices.get(&neighbour) else {
+                        continue;
+                    };
+                    for &candidate in candidates {
+                        let distance = math::norm(math::sub(point, merged[candidate as usize]));
+                        if distance <= tolerance && closest.is_none_or(|(best, _)| distance < best)
+                        {
+                            closest = Some((distance, candidate));
+                        }
+                    }
+                }
+            }
+        }
+        let vertex = match closest {
+            Some((_, candidate)) => candidate,
+            None => {
+                merged.push(point);
+                u32::try_from(merged.len() - 1).expect("internal invariant: vertex count fits u32")
+            }
+        };
+        cell_vertices.entry(key).or_default().push(vertex);
+        remap[index] = vertex;
     }
+
     let reindexed = tris
         .iter()
         .map(|t| {
@@ -266,12 +332,28 @@ pub fn check_watertight(vertices: &[Vec3], tris: &[[u32; 3]]) -> StlReport {
 /// must have applied any unit scaling before calling.
 ///
 /// # Errors
-/// [`GeometryError::Io`] on write errors.
+/// [`GeometryError::Io`] on write errors,
+/// [`GeometryError::StlParse`] if a triangle references a vertex outside
+/// `vertices`.
 pub fn write_binary_stl(
     path: &Path,
     vertices: &[Vec3],
     tris: &[[u32; 3]],
 ) -> Result<(), GeometryError> {
+    for (index, triangle) in tris.iter().enumerate() {
+        for &vertex in triangle {
+            if usize::try_from(vertex).unwrap_or(usize::MAX) >= vertices.len() {
+                return Err(GeometryError::StlParse {
+                    path: path.to_owned(),
+                    message: format!(
+                        "triangle {index} references vertex {vertex}, but the mesh has only {} vertices",
+                        vertices.len()
+                    ),
+                });
+            }
+        }
+    }
+
     let triangles: Vec<stl_io::Triangle> = tris
         .iter()
         .map(|t| {
@@ -339,6 +421,12 @@ fn finish_checked(
     tris: Vec<[u32; 3]>,
     report: StlReport,
 ) -> Result<CheckedStl, GeometryError> {
+    if report.n_triangles == 0 {
+        return Err(GeometryError::StlParse {
+            path: path.to_owned(),
+            message: "the STL file has no triangles".to_owned(),
+        });
+    }
     if report.degenerate_triangles > 0 {
         warn!(
             path = %path.display(),
@@ -354,6 +442,7 @@ fn finish_checked(
         return Err(GeometryError::StlNotWatertight {
             open_edges: report.open_edges,
             nonmanifold_edges: report.nonmanifold_edges,
+            inconsistent_edges: report.inconsistent_edges,
             example,
         });
     }
@@ -477,6 +566,41 @@ mod tests {
         let (merged, remapped) = merge_nearby_vertices(&vertices, &tris);
         assert_eq!(merged.len(), 2);
         assert_eq!(remapped, vec![[0u32, 0, 1]]);
+    }
+
+    #[test]
+    fn vertices_across_a_cell_boundary_are_merged() {
+        // The model's diagonal is 1000, so the merge tolerance is 1e-4 and
+        // the grid cells are 1e-4 wide. The two points below fall into
+        // neighbouring cells although they are only 9.5e-5 apart.
+        let vertices = vec![
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [499.99991, 0.0, 0.0],
+            [500.000005, 0.0, 0.0],
+        ];
+        let tris = vec![[0u32, 1, 2], [0u32, 2, 3]];
+        let (merged, remapped) = merge_nearby_vertices(&vertices, &tris);
+        assert_eq!(merged.len(), 3, "the two close points are merged");
+        assert_eq!(
+            remapped[0][2], remapped[1][2],
+            "both triangles use the same vertex"
+        );
+    }
+
+    #[test]
+    fn distant_vertices_are_not_merged() {
+        // 0.1 is 1e-4 of the diagonal — far beyond the 1e-7 tolerance.
+        let vertices = vec![
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [500.0, 0.0, 0.0],
+            [500.1, 0.0, 0.0],
+        ];
+        let tris = vec![[0u32, 1, 2], [0u32, 2, 3]];
+        let (merged, remapped) = merge_nearby_vertices(&vertices, &tris);
+        assert_eq!(merged.len(), 4, "distinct vertices stay distinct");
+        assert_ne!(remapped[0][2], remapped[1][2]);
     }
 
     #[test]

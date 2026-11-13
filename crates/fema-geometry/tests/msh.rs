@@ -203,7 +203,12 @@ fn box_mesh_round_trips_through_the_writer() {
 
     assert_eq!(parsed.nodes.len(), mesh.nodes.len(), "same node count");
     let expected_tags: Vec<u64> = (1..=u64::try_from(mesh.nodes.len()).unwrap_or(0)).collect();
-    assert_eq!(parsed.node_tags, expected_tags, "node tags are 1..N");
+    let mut written_tags = parsed.node_tags.clone();
+    written_tags.sort_unstable();
+    assert_eq!(
+        written_tags, expected_tags,
+        "the node tags are 1..N (their order follows the entity blocks)"
+    );
     assert_eq!(
         element_counts(&parsed),
         expected_counts(&mesh),
@@ -246,4 +251,223 @@ fn writer_converts_tet10_back_to_gmsh_order() {
             );
         }
     }
+}
+
+/// The `$Nodes` block headers of an MSH file: `(dimension, entity tag, node
+/// count)` per block.
+///
+/// A block consists of its header line, one line per node tag and one line
+/// per node coordinate; the helper skips the latter.
+fn node_blocks(text: &str) -> Vec<(u8, i32, usize)> {
+    let mut lines = text.lines().skip_while(|line| line.trim() != "$Nodes");
+    lines.next();
+    let header = lines.next().expect("a $Nodes header line");
+    let n_blocks: usize = header
+        .split_ascii_whitespace()
+        .next()
+        .expect("the block count")
+        .parse()
+        .expect("a numeric block count");
+    let mut blocks = Vec::with_capacity(n_blocks);
+    for _ in 0..n_blocks {
+        let parts: Vec<&str> = lines
+            .next()
+            .expect("a node block header")
+            .split_ascii_whitespace()
+            .collect();
+        let count: usize = parts[3].parse().expect("a numeric node count");
+        // The node tags and the node coordinates follow the header.
+        for _ in 0..2 * count {
+            lines.next();
+        }
+        blocks.push((
+            parts[0].parse().expect("a numeric dimension"),
+            parts[1].parse().expect("a numeric entity tag"),
+            count,
+        ));
+    }
+    blocks
+}
+
+/// A box mesh without any volume elements: only the boundary triangles.
+fn surface_only_mesh() -> Mesh {
+    let mesh = small_box();
+    Mesh {
+        nodes: mesh.nodes,
+        tris: mesh.tris,
+        tri_face: mesh.tri_face,
+        ..Mesh::default()
+    }
+}
+
+#[test]
+fn a_surface_only_mesh_never_uses_the_reserved_entity_tag_zero() {
+    let mesh = surface_only_mesh();
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("surface.msh");
+
+    write_msh_tet10(&mesh, &path).expect("the writer succeeds");
+    let text = std::fs::read_to_string(&path).expect("read the written file");
+
+    let blocks = node_blocks(&text);
+    assert!(!blocks.is_empty(), "the nodes are written in blocks");
+    for (dim, tag, count) in &blocks {
+        assert_ne!(*tag, 0, "the entity tag 0 is reserved in MSH 4.1");
+        assert_eq!(*dim, 2, "a surface-only mesh owns its nodes on surfaces");
+        assert!(*count > 0, "a node block is never empty");
+    }
+
+    let parsed = read_msh(&path).expect("the written file parses back");
+    assert_eq!(parsed.nodes.len(), mesh.nodes.len(), "same node count");
+}
+
+#[test]
+fn a_multi_volume_mesh_spreads_its_nodes_over_the_volumes() {
+    let mut mesh = box_mesh(&BoxMeshSpec {
+        min: [0.0, 0.0, 0.0],
+        max: [2.0, 1.0, 1.0],
+        divisions: [2, 1, 1],
+    });
+    // The second cell becomes a volume of its own.
+    let half = mesh.tets.len() / 2;
+    for tag in mesh.tet_volume.iter_mut().skip(half) {
+        *tag = 2;
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("two_volumes.msh");
+    write_msh_tet10(&mesh, &path).expect("the writer succeeds");
+    let text = std::fs::read_to_string(&path).expect("read the written file");
+
+    let blocks = node_blocks(&text);
+    let volumes: Vec<_> = blocks.iter().filter(|(dim, _, _)| *dim == 3).collect();
+    assert_eq!(volumes.len(), 2, "one node block per volume");
+    let mut tags: Vec<i32> = volumes.iter().map(|(_, tag, _)| *tag).collect();
+    tags.sort_unstable();
+    assert_eq!(
+        tags,
+        vec![1, 2],
+        "the blocks sit on the two volume entities"
+    );
+    for (_, _, count) in &volumes {
+        assert!(*count > 0, "both volumes own nodes");
+    }
+    let total: usize = blocks.iter().map(|(_, _, count)| count).sum();
+    assert_eq!(total, mesh.nodes.len(), "every node is written once");
+
+    let parsed = read_msh(&path).expect("the written file parses back");
+    assert_eq!(parsed.nodes.len(), mesh.nodes.len(), "same node count");
+}
+
+#[test]
+fn a_huge_element_count_is_an_error_and_not_a_panic() {
+    let text = concat!(
+        "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n",
+        "$Nodes\n1 1 1 1\n3 1 0 1\n1\n0 0 0\n$EndNodes\n",
+        "$Elements\n2 1 1 1\n",
+        "3 1 15 1\n1 1\n",
+        "3 1 15 18446744073709551615\n",
+        "$EndElements\n",
+    );
+    let err = parse_msh(text).expect_err("the element count must not overflow");
+    assert!(matches!(err, MshError::Syntax { .. }), "{err:?}");
+}
+
+#[test]
+fn an_element_type_beyond_u32_is_rejected() {
+    let text = concat!(
+        "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n",
+        "$Nodes\n1 1 1 1\n3 1 0 1\n1\n0 0 0\n$EndNodes\n",
+        "$Elements\n1 1 1 1\n3 1 4294967298 1\n1 1\n$EndElements\n",
+    );
+    let err = parse_msh(text).expect_err("4294967298 must not alias to TRI3");
+    assert!(
+        matches!(
+            err,
+            MshError::UnknownElementType {
+                element_type: 4_294_967_298,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_point_entity_has_no_parametric_coordinates() {
+    let text = concat!(
+        "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n",
+        "$Nodes\n1 1 1 1\n0 1 1 1\n1\n0 0 0\n$EndNodes\n",
+        "$Elements\n0 0 1 0\n$EndElements\n",
+    );
+    let file = parse_msh(text).expect("a dim-0 parametric node block parses");
+    assert_eq!(file.nodes, vec![[0.0, 0.0, 0.0]]);
+    assert_eq!(file.node_tags, vec![1]);
+}
+
+#[test]
+fn an_empty_file_is_not_an_empty_mesh() {
+    let err = parse_msh("").expect_err("an empty file must be rejected");
+    assert!(matches!(err, MshError::Syntax { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("$MeshFormat"),
+        "the error names the missing section: {err}"
+    );
+}
+
+#[test]
+fn a_header_only_file_names_the_missing_sections() {
+    let text = "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n";
+    let err = parse_msh(text).expect_err("a file without nodes and elements is broken");
+    let message = err.to_string();
+    assert!(message.contains("$Nodes"), "{message}");
+    assert!(message.contains("$Elements"), "{message}");
+}
+
+#[test]
+fn a_binary_file_is_reported_as_binary_and_not_as_an_io_error() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("binary.msh");
+
+    // A header that announces a binary file, followed by bytes that are not
+    // valid UTF-8 (as in a real binary MSH file).
+    let mut bytes = b"$MeshFormat\n4.1 1 8\n$EndMeshFormat\n".to_vec();
+    bytes.extend_from_slice(&[0x00, 0x9f, 0x92, 0x96]);
+    std::fs::write(&path, &bytes).expect("write the file");
+
+    let err = read_msh(&path).expect_err("binary files must be rejected");
+    assert!(matches!(err, MshError::BinaryNotSupported), "{err:?}");
+}
+
+#[test]
+fn a_binary_msh_preamble_is_recognised() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("binary_preamble.msh");
+
+    // The MSH 4.1 binary preamble: int one; int numTags; char tag[numTags];
+    // int fileType; int dataSize.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&11u32.to_le_bytes());
+    bytes.extend_from_slice(b"$MeshFormat");
+    bytes.extend_from_slice(&1i32.to_le_bytes());
+    bytes.extend_from_slice(&8i32.to_le_bytes());
+    bytes.extend_from_slice(&[0x00, 0x9f, 0x92, 0x96]);
+    std::fs::write(&path, &bytes).expect("write the file");
+
+    let err = read_msh(&path).expect_err("binary files must be rejected");
+    assert!(matches!(err, MshError::BinaryNotSupported), "{err:?}");
+}
+
+#[test]
+fn read_msh_names_the_file_in_its_errors() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("broken.msh");
+    std::fs::write(&path, "$MeshFormat\n4.1 0 8\nnot a section\n").expect("write the file");
+
+    let err = read_msh(&path).expect_err("the file is malformed");
+    assert!(
+        err.to_string().contains(&path.display().to_string()),
+        "the error names the file: {err}"
+    );
 }

@@ -6,5 +6,6 @@
 
 pub use crate::case::CaseError;
 pub use crate::config::ConfigError;
+pub use crate::groups::GroupError;
 pub use crate::material::MaterialError;
 pub use crate::tools::ToolError;

@@ -68,9 +68,20 @@ impl DofMap {
     ///
     /// Contributions from linear DOFs are multiplied by their coefficients;
     /// prescribed DOFs are dropped.
+    ///
+    /// Panics if `f.len() != self.n_total()` — a stretched or truncated load
+    /// vector is a programming error, not runtime data. Truncation in
+    /// particular would silently drop loads on virtual DOFs.
     pub fn reduce_vector(&self, f: &[f64]) -> Vec<f64> {
+        assert_eq!(
+            f.len(),
+            self.n_total(),
+            "load vector has wrong length: expected {}, got {}",
+            self.n_total(),
+            f.len()
+        );
         let mut f_eq = vec![0.0; self.n_eq];
-        for (dof, &value) in f.iter().enumerate().take(self.n_total()) {
+        for (dof, &value) in f.iter().enumerate() {
             let (equations, coefficients) = self.terms(dof);
             for (&equation, &coefficient) in equations.iter().zip(coefficients) {
                 f_eq[equation as usize] += coefficient * value;
@@ -181,8 +192,15 @@ impl DofMapBuilder {
     ///
     /// Chained constraints, prescribed masters, and overlaps with prescribed
     /// values are rejected. Virtual DOFs may be masters but must remain free.
+    /// An empty master list is rejected: it would silently constrain the DOF
+    /// to zero without appearing in [`DofMap::prescribed_dofs`].
     pub fn tie(&mut self, dof: usize, terms: Vec<(usize, f64)>) -> Result<(), FemError> {
         self.check_physical_dof(dof)?;
+        if terms.is_empty() {
+            return Err(FemError::DofConflict(format!(
+                "dof {dof} cannot be tied to an empty master list; a linear constraint needs at least one master dof"
+            )));
+        }
         match self.pending[dof] {
             Pending::Prescribed(_) => {
                 return Err(FemError::DofConflict(format!(
@@ -441,5 +459,43 @@ mod tests {
         assert!(builder.tie(1, vec![(0, 1.0)]).is_err());
         builder.tie(0, vec![(1, 2.0)]).unwrap();
         assert_eq!(builder.build().unwrap().kind(1), &DofKind::Free(0));
+    }
+
+    #[test]
+    fn rejects_empty_master_list_in_tie() {
+        let mut builder = DofMapBuilder::new(2);
+        let error = builder.tie(0, vec![]).unwrap_err();
+        assert!(matches!(error, FemError::DofConflict(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("cannot be tied to an empty master list"),
+            "unexpected error message: {error}"
+        );
+
+        // The rejected tie must not have constrained the DOF to zero.
+        let map = builder.build().unwrap();
+        assert_eq!(map.kind(0), &DofKind::Free(0));
+        assert_eq!(map.prescribed_dofs().count(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "load vector has wrong length: expected 5, got 3")]
+    fn rejects_short_load_vector() {
+        let mut builder = DofMapBuilder::new(2);
+        builder.add_virtual(3);
+        let map = builder.build().unwrap();
+        assert_eq!(map.n_total(), 5);
+        map.reduce_vector(&[1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "load vector has wrong length: expected 5, got 6")]
+    fn rejects_long_load_vector() {
+        let mut builder = DofMapBuilder::new(2);
+        builder.add_virtual(3);
+        let map = builder.build().unwrap();
+        assert_eq!(map.n_total(), 5);
+        map.reduce_vector(&[1.0; 6]);
     }
 }

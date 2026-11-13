@@ -210,10 +210,29 @@ impl ProgressSink for TracingSink {
                 time,
                 values,
             } => {
-                tracing::debug!(iteration, ?time, n_values = values.len(), "residuals");
+                tracing::debug!(
+                    iteration,
+                    ?time,
+                    n_values = values.len(),
+                    values = format_residuals(&values),
+                    "residuals"
+                );
             }
         }
     }
+}
+
+/// Formats residual `(field, value)` pairs for logging, e.g.
+/// `"Ux=1e-6, Uy=2.5e-7"`.
+///
+/// The values are the actual residuals of the solver, on its own scale.
+#[must_use]
+pub fn format_residuals(values: &[(String, f64)]) -> String {
+    values
+        .iter()
+        .map(|(field, value)| format!("{field}={value:e}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Error returned when an operation was cancelled through a [`CancelToken`].
@@ -507,6 +526,99 @@ mod tests {
             time: Some(0.5),
             values: vec![("Ux".to_owned(), 1.0e-6)],
         });
+    }
+
+    #[test]
+    fn residual_values_are_formatted_with_their_field_names() {
+        let formatted = format_residuals(&[("Ux".to_owned(), 1.0e-6), ("Uy".to_owned(), 2.5e-7)]);
+        assert!(formatted.contains("Ux"), "field name missing: {formatted}");
+        assert!(formatted.contains("1e-6"), "value missing: {formatted}");
+        assert!(formatted.contains("Uy"), "field name missing: {formatted}");
+        assert!(formatted.contains("2.5e-7"), "value missing: {formatted}");
+    }
+
+    #[test]
+    fn tracing_sink_logs_the_residual_values() {
+        let subscriber = CapturingSubscriber::default();
+
+        let sink = TracingSink;
+        tracing::subscriber::with_default(subscriber.clone(), || {
+            // Rebuild the callsite interest cache: without it the global
+            // level filter stays at `off` and no event is ever emitted.
+            tracing::callsite::rebuild_interest_cache();
+            sink.event(ProgressEvent::Residuals {
+                iteration: 3,
+                time: Some(0.25),
+                values: vec![("Ux".to_owned(), 1.0e-6), ("Uy".to_owned(), 2.5e-7)],
+            });
+        });
+
+        let logged = subscriber
+            .logged
+            .lock()
+            .expect("captured events poisoned")
+            .clone()
+            .join("\n");
+        assert!(
+            logged.contains("Ux"),
+            "the residual field name must be logged: {logged}"
+        );
+        assert!(
+            logged.contains("1e-6"),
+            "the residual value must be logged: {logged}"
+        );
+        assert!(
+            logged.contains("Uy"),
+            "the residual field name must be logged: {logged}"
+        );
+        assert!(
+            logged.contains("2.5e-7"),
+            "the residual value must be logged: {logged}"
+        );
+    }
+
+    /// Subscriber that records the fields of every event it sees.
+    #[derive(Clone, Default)]
+    struct CapturingSubscriber {
+        /// One string per event, with all its fields.
+        logged: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for CapturingSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::Id {
+            tracing::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::Id, _follows: &tracing::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = FieldVisitor(String::new());
+            event.record(&mut visitor);
+            self.logged
+                .lock()
+                .expect("captured events poisoned")
+                .push(visitor.0);
+        }
+
+        fn enter(&self, _span: &tracing::Id) {}
+
+        fn exit(&self, _span: &tracing::Id) {}
+    }
+
+    /// Records every field of an event as `name=value` pairs.
+    struct FieldVisitor(String);
+
+    impl tracing::field::Visit for FieldVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "{}={:?} ", field.name(), value);
+        }
     }
 
     #[test]

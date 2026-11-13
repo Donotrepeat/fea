@@ -3,15 +3,20 @@
 //! [`write_msh_tet10`] writes a [`Mesh`] as MSH 4.1 ASCII: one `$Entities`
 //! entry per entity tag (points at their node position, curves/surfaces/
 //! volumes with bounding boxes; volumes list all face tags as bounding
-//! surfaces), `$Nodes` in a single block on the first volume entity, and
-//! `$Elements` with one block per (dimension, tag, type) group. Element tags
-//! are renumbered 1..N; node tags are index + 1.
+//! surfaces), `$Nodes` in one block per owning entity, and `$Elements` with
+//! one block per (dimension, tag, type) group. Element tags are renumbered
+//! 1..N; node tags are index + 1.
+//!
+//! A node belongs to the highest-dimensional entity that uses it: a node of
+//! a tetrahedron is written in the block of its volume, a node that only
+//! occurs in a boundary triangle in the block of its surface, and so on. The
+//! entity tag 0 is reserved in MSH 4.1 and is never written.
 //!
 //! Tet10 connectivity is converted back to Gmsh node order (contracts §2.1:
 //! `GMSH_TET10_TO_FEMA` is its own inverse, so the same permutation applies in
 //! both directions). Tri6, Line3 and point elements share our ordering.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -46,9 +51,10 @@ pub fn write_msh_tet10(mesh: &Mesh, path: &Path) -> Result<(), MshError> {
 
 /// Writes the whole document into `out` as raw I/O.
 fn write_all(mesh: &Mesh, out: &mut impl Write) -> std::io::Result<()> {
+    let layout = node_layout(mesh);
     write_mesh_format(out)?;
-    write_entities(mesh, out)?;
-    write_nodes(mesh, out)?;
+    write_entities(mesh, layout.fallback_point, out)?;
+    write_nodes(mesh, &layout, out)?;
     write_elements(mesh, out)
 }
 
@@ -106,8 +112,13 @@ fn node_bbox(mesh: &Mesh, nodes: &[NodeIdx]) -> Option<Aabb> {
 /// Points sit at their node position; curves and surfaces carry their node
 /// bounding box; volumes carry the bounding box of their tetrahedra plus all
 /// face tags as bounding surfaces (no physical tags anywhere; per contracts
-/// §8.1).
-fn write_entities(mesh: &Mesh, out: &mut impl Write) -> std::io::Result<()> {
+/// §8.1). `fallback_point` is the point entity that owns the nodes no
+/// element refers to; it is only needed for a mesh without any element.
+fn write_entities(
+    mesh: &Mesh,
+    fallback_point: Option<(i32, Vec3)>,
+    out: &mut impl Write,
+) -> std::io::Result<()> {
     let vertex_groups = group_by_tag(&mesh.point_vertex);
     let curve_groups = group_by_tag(&mesh.line_curve);
     let face_groups = group_by_tag(&mesh.tri_face);
@@ -118,7 +129,7 @@ fn write_entities(mesh: &Mesh, out: &mut impl Write) -> std::io::Result<()> {
     writeln!(
         out,
         "{} {} {} {}",
-        vertex_groups.len(),
+        vertex_groups.len() + usize::from(fallback_point.is_some()),
         curve_groups.len(),
         face_groups.len(),
         volume_groups.len()
@@ -128,6 +139,14 @@ fn write_entities(mesh: &Mesh, out: &mut impl Write) -> std::io::Result<()> {
         // A point element holds a single node; position [m].
         let node = mesh.points[indices.first().copied().expect("groups are never empty")];
         let position = mesh.nodes[node as usize];
+        writeln!(
+            out,
+            "{} {} {} {} 0",
+            tag, position[0], position[1], position[2]
+        )?;
+    }
+
+    if let Some((tag, position)) = fallback_point {
         writeln!(
             out,
             "{} {} {} {} 0",
@@ -172,8 +191,116 @@ fn write_entities(mesh: &Mesh, out: &mut impl Write) -> std::io::Result<()> {
     writeln!(out, "$EndEntities")
 }
 
-/// Writes the `$Nodes` section as one block on the first volume entity.
-fn write_nodes(mesh: &Mesh, out: &mut impl Write) -> std::io::Result<()> {
+/// One `$Nodes` block: the nodes owned by one entity.
+struct NodeBlock {
+    /// Entity dimension (0 point, 1 curve, 2 surface, 3 volume).
+    dim: u8,
+    /// Entity tag of the block (never 0 — that tag is reserved).
+    tag: i32,
+    /// The nodes of the block, in ascending node index order.
+    nodes: Vec<NodeIdx>,
+}
+
+/// The node blocks of a mesh and the point entity they may need.
+struct NodeLayout {
+    /// One block per owning entity, ordered by (dimension, tag).
+    blocks: Vec<NodeBlock>,
+    /// A point entity that owns the nodes no element refers to; `None` when
+    /// every node belongs to an element.
+    fallback_point: Option<(i32, Vec3)>,
+}
+
+/// Assigns every node of the mesh to the entity that owns it.
+///
+/// A node is owned by the highest-dimensional element that uses it: a
+/// tetrahedron node belongs to its volume, a node that only occurs in a
+/// boundary triangle belongs to its surface, and so on. Nodes that no
+/// element uses (e.g. the centre node of a box mesh) fall back to the
+/// highest-dimensional entity of the mesh; a mesh without any element gets a
+/// synthetic point entity, because the reserved entity tag 0 must never be
+/// written.
+fn node_layout(mesh: &Mesh) -> NodeLayout {
+    let mut owners: Vec<Option<(u8, i32)>> = vec![None; mesh.nodes.len()];
+
+    for (tet, &tag) in mesh.tets.iter().zip(&mesh.tet_volume) {
+        for &node in tet {
+            claim_node(&mut owners, node, 3, entity_tag(tag));
+        }
+    }
+    for (triangle, &tag) in mesh.tris.iter().zip(&mesh.tri_face) {
+        for &node in triangle {
+            claim_node(&mut owners, node, 2, entity_tag(tag));
+        }
+    }
+    for (line, &tag) in mesh.lines.iter().zip(&mesh.line_curve) {
+        for &node in line {
+            claim_node(&mut owners, node, 1, entity_tag(tag));
+        }
+    }
+    for (&node, &tag) in mesh.points.iter().zip(&mesh.point_vertex) {
+        claim_node(&mut owners, node, 0, entity_tag(tag));
+    }
+
+    let mut groups: BTreeMap<(u8, i32), Vec<NodeIdx>> = BTreeMap::new();
+    let mut orphans: Vec<NodeIdx> = Vec::new();
+    for (index, owner) in owners.iter().enumerate() {
+        match owner {
+            Some(key) => groups.entry(*key).or_default().push(index as NodeIdx),
+            None => orphans.push(index as NodeIdx),
+        }
+    }
+
+    let mut fallback_point = None;
+    if !orphans.is_empty() {
+        // Prefer the highest-dimensional entity (the orphans usually lie
+        // inside a volume); the reserved tag 0 is never used, so a mesh
+        // without any element gets a synthetic point entity.
+        let owner = match highest_dimension_key(&groups) {
+            Some(key) => key,
+            None => {
+                fallback_point = Some((1, mesh.nodes.first().copied().unwrap_or([0.0; 3])));
+                (0, 1)
+            }
+        };
+        groups.entry(owner).or_default().extend(orphans);
+    }
+
+    let blocks = groups
+        .into_iter()
+        .map(|((dim, tag), nodes)| NodeBlock { dim, tag, nodes })
+        .collect();
+    NodeLayout {
+        blocks,
+        fallback_point,
+    }
+}
+
+/// Records `owner` for `node` unless the node already has an owner.
+///
+/// Out-of-range node indices are ignored: a malformed mesh must not make the
+/// writer panic.
+fn claim_node(owners: &mut [Option<(u8, i32)>], node: NodeIdx, dim: u8, tag: i32) {
+    if let Some(slot) = owners.get_mut(node as usize)
+        && slot.is_none()
+    {
+        *slot = Some((dim, tag));
+    }
+}
+
+/// Returns the key of the highest-dimensional group (the smallest tag of
+/// that dimension), or `None` when there is no group at all.
+fn highest_dimension_key(groups: &BTreeMap<(u8, i32), Vec<NodeIdx>>) -> Option<(u8, i32)> {
+    let max_dim = groups.keys().map(|(dim, _)| *dim).max()?;
+    groups.keys().find(|(dim, _)| *dim == max_dim).copied()
+}
+
+/// Converts an entity tag into the `i32` of the MSH file format.
+fn entity_tag(tag: EntityTag) -> i32 {
+    i32::try_from(tag).unwrap_or(i32::MAX)
+}
+
+/// Writes the `$Nodes` section as one block per owning entity.
+fn write_nodes(mesh: &Mesh, layout: &NodeLayout, out: &mut impl Write) -> std::io::Result<()> {
     let n_nodes = mesh.nodes.len();
     writeln!(out, "$Nodes")?;
     if n_nodes == 0 {
@@ -182,21 +309,19 @@ fn write_nodes(mesh: &Mesh, out: &mut impl Write) -> std::io::Result<()> {
         return Ok(());
     }
 
-    // Entity tag of the block: the first (smallest) volume entity, 0 if the
-    // mesh has no volume elements at all.
-    let entity_tag = mesh
-        .volume_tags()
-        .into_iter()
-        .next()
-        .map_or(0_i64, i64::from);
+    let n_blocks = layout.blocks.len();
     let max_node_tag = u64::try_from(n_nodes).unwrap_or(0);
-    writeln!(out, "1 {} 1 {}", n_nodes, n_nodes)?;
-    writeln!(out, "3 {entity_tag} 0 {n_nodes}")?;
-    for tag in 1..=max_node_tag {
-        writeln!(out, "{tag}")?;
-    }
-    for node in &mesh.nodes {
-        writeln!(out, "{} {} {}", node[0], node[1], node[2])?;
+    writeln!(out, "{n_blocks} {n_nodes} 1 {max_node_tag}")?;
+    for block in &layout.blocks {
+        writeln!(out, "{} {} 0 {}", block.dim, block.tag, block.nodes.len())?;
+        for &node in &block.nodes {
+            // Node tags are index + 1 (writer convention, contracts §8.1).
+            writeln!(out, "{}", u64::from(node) + 1)?;
+        }
+        for &node in &block.nodes {
+            let position = mesh.nodes[node as usize];
+            writeln!(out, "{} {} {}", position[0], position[1], position[2])?;
+        }
     }
     writeln!(out, "$EndNodes")
 }

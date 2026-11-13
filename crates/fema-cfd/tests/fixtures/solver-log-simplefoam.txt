@@ -1,0 +1,51 @@
+Build  : 9d6d4a9c789f on Linux
+Exec   : simpleFoam
+Date   : Oct 31 2026
+Time   : Oct 31 2026
+Host   : localhost
+PID    : 1234
+
+Create time
+
+Create mesh for time = 0
+
+Reading transportProperties
+
+SIMPLE: convergence criteria
+    field p	 tolerance 1e-05
+    field U	 tolerance 1e-05
+
+Time = 1
+
+smoothSolver:  Solving for Ux, Initial residual = 0.523, Final residual = 3.45e-02, No Iterations 12
+smoothSolver:  Solving for Uy, Initial residual = 0.412, Final residual = 2.11e-02, No Iterations 11
+smoothSolver:  Solving for Uz, Initial residual = 0.398, Final residual = 1.98e-02, No Iterations 10
+GAMG:  Solving for p, Initial residual = 0.991, Final residual = 4.52e-02, No Iterations 6
+time step continuity errors : sum local = 1.20e-03, global = 3.40e-05, cumulative = 3.40e-05
+smoothSolver:  Solving for k, Initial residual = 0.123, Final residual = 5.67e-03, No Iterations 5
+smoothSolver:  Solving for epsilon, Initial residual = 0.0987, Final residual = 4.32e-03, No Iterations 5
+ExecutionTime = 0.42 s  ClockTime = 0 s
+
+Time = 2
+
+smoothSolver:  Solving for Ux, Initial residual = 0.123, Final residual = 4.44e-03, No Iterations 9
+smoothSolver:  Solving for Uy, Initial residual = 0.0987, Final residual = 3.21e-03, No Iterations 8
+smoothSolver:  Solving for Uz, Initial residual = 0.0876, Final residual = 2.87e-03, No Iterations 8
+GAMG:  Solving for p, Initial residual = 0.0543, Final residual = 2.99e-03, No Iterations 5
+time step continuity errors : sum local = 8.10e-05, global = 2.20e-06, cumulative = 3.62e-05
+smoothSolver:  Solving for k, Initial residual = 0.0456, Final residual = 1.89e-03, No Iterations 4
+smoothSolver:  Solving for epsilon, Initial residual = 0.0321, Final residual = 1.32e-03, No Iterations 4
+ExecutionTime = 0.71 s  ClockTime = 0 s
+
+Time = 3
+
+smoothSolver:  Solving for Ux, Initial residual = 2.34e-02, Final residual = 8.12e-04, No Iterations 6
+smoothSolver:  Solving for Uy, Initial residual = 1.87e-02, Final residual = 6.55e-04, No Iterations 6
+smoothSolver:  Solving for Uz, Initial residual = 1.43e-02, Final residual = 5.01e-04, No Iterations 5
+GAMG:  Solving for p, Initial residual = 9.87e-03, Final residual = 4.12e-04, No Iterations 4
+time step continuity errors : sum local = 5.60e-06, global = 1.50e-07, cumulative = 3.63e-05
+smoothSolver:  Solving for k, Initial residual = 4.21e-03, Final residual = 1.55e-04, No Iterations 3
+smoothSolver:  Solving for epsilon, Initial residual = 3.90e-03, Final residual = 1.42e-04, No Iterations 3
+ExecutionTime = 1.02 s  ClockTime = 1 s
+
+End

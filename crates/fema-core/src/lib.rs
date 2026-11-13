@@ -30,8 +30,10 @@ pub mod tools;
 
 pub mod topology;
 
+pub use assign::{ElementMaterials, ResolvedMaterial};
 pub use case::{Case, CaseError, LoadedCase};
 pub use config::{ConfigError, FemaConfig};
+pub use groups::{GroupDef, GroupError};
 pub use ids::*;
 pub use material::{
     BUILTIN_NAMES, Conductivity, Elastic, ElasticModel, Material, MaterialError, MaterialFile,

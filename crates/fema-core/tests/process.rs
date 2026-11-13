@@ -137,13 +137,69 @@ fn non_zero_exit_is_failed() {
     let err = run_streaming(&sh_spec("exit 3", "sh-exit", None), &ctx(), &mut |_, _| {})
         .expect_err("must fail");
     match err {
-        ProcessError::Failed { label, code, tail } => {
+        ProcessError::Failed {
+            label,
+            code,
+            signal,
+            tail,
+        } => {
             assert_eq!(label, "sh-exit");
             assert_eq!(code, Some(3));
+            assert_eq!(signal, None, "an exit code is not a signal");
             assert!(tail.is_empty(), "no output => empty tail, got {tail:?}");
         }
         other => panic!("expected Failed, got {other:?}"),
     }
+}
+
+/// A child killed by a signal has no exit code: it must be reported as a
+/// failure, not as a successful run.
+#[test]
+fn a_child_killed_by_a_signal_is_a_failure() {
+    let err = run_streaming(
+        &sh_spec("kill -SEGV $$", "segv", None),
+        &ctx(),
+        &mut |_, _| {},
+    )
+    .expect_err("a signal-killed child must not be reported as a success");
+    match &err {
+        ProcessError::Failed {
+            label,
+            code,
+            signal,
+            ..
+        } => {
+            assert_eq!(label, "segv");
+            assert_eq!(*code, None, "a signal-killed child has no exit code");
+            assert_eq!(*signal, Some(11), "the killing signal must be reported");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    let message = err.to_string();
+    assert!(
+        message.contains("SIGSEGV"),
+        "the message must name the signal: {message}"
+    );
+}
+
+/// A background process that keeps stdout open must not stall the run: the
+/// run ends with the direct child, not with the pipe EOF.
+#[test]
+fn a_background_process_holding_stdout_does_not_stall_the_run() {
+    let start = Instant::now();
+    let out = run_streaming(
+        &sh_spec("sleep 5 & exit 0", "background", None),
+        &ctx(),
+        &mut |_, _| {},
+    )
+    .expect("the direct child exited successfully");
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.status_code, Some(0));
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the run must not wait for the background child, took {elapsed:?}"
+    );
 }
 
 /// `Failed.tail` carries the last 20 lines of stderr.

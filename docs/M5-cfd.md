@@ -226,7 +226,7 @@ D10 (ESI v2312+) and D11 (geometry limits) constrain everything.
   name (`turbulentTransportModels.C` / `compressibleTurbulenceModels.C`) and use
   the registered name; record it in a comment and in the fixture.**
 - **Files to create / modify:** `crates/fema-cfd/src/{properties.rs,turbulence.rs}`, `lib.rs`.
-- **Interface:** `pub struct FluidProperties { pub name: String, pub rho: f64, pub nu: f64, pub mu: f64, pub cp: f64, pub gamma: f64, pub r_specific: f64, pub pr: f64 }` (contracts §13 uses `FluidProperties`); `pub fn resolve_fluid(case: &Case) -> Result<FluidProperties, CfdError>`; `pub fn constant_dicts(plan: &CfdPlan) -> Vec<(String /*rel path*/, FoamDict)>`.
+- **Interface:** `pub struct FluidProperties { pub name: String, pub rho: f64, pub nu: f64, pub mu: f64, pub cp: f64, pub gamma: f64, pub r_specific: f64, pub pr: f64 }` (contracts §13 uses `FluidProperties` — this RESOLVED struct is `fema_cfd::FluidProperties` in module `properties.rs`; it is a different type from the case-file override `fema_core::case::cfd::FluidProperties` in contracts §5 — that one is the INPUT to `resolve_fluid`); `pub fn resolve_fluid(case: &Case) -> Result<FluidProperties, CfdError>`; `pub fn constant_dicts(plan: &CfdPlan) -> Vec<(String /*rel path*/, FoamDict)>`.
 - **Implementation notes:** Which dict files exist depends on the solver flavour
   (ESI 2312: incompressible → `constant/physicalProperties` +
   `constant/momentumTransport`; older: transportProperties/turbulenceProperties —
@@ -256,7 +256,8 @@ D10 (ESI v2312+) and D11 (geometry limits) constrain everything.
 - **Implementation notes:** Compressible inlets: k/ω same (specific), ε same;
   alphat/Pr_t handled in the field files (M5-09/17). Pure math module — no I/O.
 - **Acceptance criteria / tests:** Hand-computed reference values for U = 10, I =
-  0.05, ℓ = 0.1: k = 0.375, ε = 0.0294… (compute exactly in the test), ω, ν_t.
+  0.05, ℓ = 0.1: k = 0.375, ε = C_μ^0.75·k^1.5/ℓ = 0.37735… (compute exactly in the
+  test from the formula, not the rounded decimal), ω = k^0.5/(C_μ^0.25·ℓ), ν_t.
   Defaults applied when 0/absent. Sanity warnings (ratio bounds) — assert the warn
   path via a tracing capture or return a warning list (prefer: return
   `Vec<String>` of warnings in a companion fn `inlet_turbulence_checked` used by

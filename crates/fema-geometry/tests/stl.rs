@@ -36,6 +36,36 @@ fn cube_tris() -> Vec<[u32; 3]> {
     ]
 }
 
+/// An ASCII STL of the unit cube whose first corner is displaced by
+/// `offset` — the crack an `f32` round-trip through a CAD export leaves.
+fn ascii_cube_with_a_crack(offset: f64) -> String {
+    let vertices = cube_vertices();
+    let mut text = String::from("solid cube\n");
+    for (index, triangle) in cube_tris().iter().enumerate() {
+        let corners: Vec<Vec3> = triangle
+            .iter()
+            .map(|&i| {
+                let corner = vertices[i as usize];
+                if index == 0 && i == triangle[0] {
+                    [offset, corner[1], corner[2]]
+                } else {
+                    corner
+                }
+            })
+            .collect();
+        text.push_str("facet normal 0 0 0\nouter loop\n");
+        for corner in corners {
+            text.push_str(&format!(
+                "vertex {} {} {}\n",
+                corner[0], corner[1], corner[2]
+            ));
+        }
+        text.push_str("endloop\nendfacet\n");
+    }
+    text.push_str("endsolid cube\n");
+    text
+}
+
 #[test]
 fn scale_0_001_gives_volume_1e9_mm() {
     let dir = TempDir::new().unwrap();
@@ -66,4 +96,62 @@ fn binary_write_read_round_trips() {
     assert_eq!(report.inconsistent_edges, 0);
     // f32 coordinates change the volume by at most ~1e-6.
     assert_relative_eq!(report.signed_volume, 1.0, epsilon = 1e-6);
+}
+
+#[test]
+fn an_stl_without_triangles_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("empty.stl");
+    std::fs::write(&path, "solid s\nendsolid s").unwrap();
+
+    let err = read_stl(&path).expect_err("an STL without triangles carries no geometry");
+    assert!(err.to_string().contains("no triangles"), "{err}");
+
+    let err = load_checked_stl(&path, 1.0).expect_err("an empty STL is not a closed mesh");
+    assert!(err.to_string().contains("no triangles"), "{err}");
+}
+
+#[test]
+fn a_crack_of_one_float_round_trip_is_repaired() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cracked.stl");
+    // 1e-7 of the unit cube's diagonal: one `f32` round trip.
+    std::fs::write(&path, ascii_cube_with_a_crack(1e-7)).unwrap();
+
+    let (vertices, tris) = read_stl(&path).expect("the cracked STL reads");
+    assert_eq!(vertices.len(), 8, "the crack is welded");
+    let report = check_watertight(&vertices, &tris);
+    assert_eq!(report.open_edges, 0);
+    assert_eq!(report.nonmanifold_edges, 0);
+    assert_eq!(report.inconsistent_edges, 0);
+
+    let (_, _, report) = load_checked_stl(&path, 1.0).expect("the repaired mesh is watertight");
+    assert_eq!(report.n_vertices, 8);
+}
+
+#[test]
+fn writing_a_vertex_index_out_of_range_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("bad.stl");
+    // The mesh has two vertices, the triangle asks for vertex 7.
+    let tris = vec![[0u32, 1, 7]];
+    let err = write_binary_stl(&path, &cube_vertices()[..2], &tris)
+        .expect_err("the triangle references a vertex that does not exist");
+    assert!(err.to_string().contains('7'), "{err}");
+}
+
+#[test]
+fn the_watertight_error_reports_inconsistent_edges() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("flipped.stl");
+    let mut tris = cube_tris();
+    tris[0] = [tris[0][0], tris[0][2], tris[0][1]];
+    write_binary_stl(&path, &cube_vertices(), &tris).unwrap();
+
+    let err = load_checked_stl(&path, 1.0).expect_err("the flipped triangle breaks the mesh");
+    let message = err.to_string();
+    assert!(
+        message.contains("3 inconsistently oriented edges"),
+        "the message names the real defect: {message}"
+    );
 }

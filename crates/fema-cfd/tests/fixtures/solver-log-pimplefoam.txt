@@ -1,0 +1,57 @@
+Build  : 9d6d4a9c789f on Linux
+Exec   : pimpleFoam
+Date   : Oct 31 2026
+Time   : Oct 31 2026
+Host   : localhost
+PID    : 2345
+
+Create time
+
+Create mesh for time = 0
+
+PIMPLE: max iterations = 40; overall iter compatibility criteria
+    field p	 tolerance 1e-05
+
+deltaT          = 0.002
+Courant Number mean: 0.05 max: 0.21
+
+Time = 0
+
+PIMPLE: iteration 1
+DILUPBiCGStab:  Solving for Ux, Initial residual = 0.0042, Final residual = 1.85e-05, No Iterations 2
+DILUPBiCGStab:  Solving for Uy, Initial residual = 0.0038, Final residual = 1.62e-05, No Iterations 2
+DILUPBiCGStab:  Solving for Uz, Initial residual = 0.0029, Final residual = 1.14e-05, No Iterations 2
+GAMG:  Solving for p, Initial residual = 0.0875, Final residual = 3.41e-06, No Iterations 4
+time step continuity errors : sum local = 5.21e-09, global = 3.10e-11, cumulative = 3.10e-11
+PIMPLE: iteration 2
+DILUPBiCGStab:  Solving for Ux, Initial residual = 0.0011, Final residual = 4.52e-06, No Iterations 2
+DILUPBiCGStab:  Solving for Uy, Initial residual = 0.0009, Final residual = 3.98e-06, No Iterations 2
+DILUPBiCGStab:  Solving for Uz, Initial residual = 0.0007, Final residual = 3.10e-06, No Iterations 2
+GAMG:  Solving for p, Initial residual = 0.0098, Final residual = 3.02e-07, No Iterations 4
+time step continuity errors : sum local = 4.61e-10, global = 2.71e-12, cumulative = 3.13e-11
+smoothSolver:  Solving for k, Initial residual = 0.0021, Final residual = 8.44e-06, No Iterations 3
+smoothSolver:  Solving for omega, Initial residual = 0.0017, Final residual = 6.90e-06, No Iterations 3
+ExecutionTime = 0.35 s  ClockTime = 0 s
+
+deltaT          = 0.002
+Courant Number mean: 0.04 max: 0.19
+
+Time = 0.002
+
+PIMPLE: iteration 1
+DILUPBiCGStab:  Solving for Ux, Initial residual = 0.0008, Final residual = 3.21e-06, No Iterations 2
+DILUPBiCGStab:  Solving for Uy, Initial residual = 0.0006, Final residual = 2.87e-06, No Iterations 2
+DILUPBiCGStab:  Solving for Uz, Initial residual = 0.0005, Final residual = 2.20e-06, No Iterations 2
+GAMG:  Solving for p, Initial residual = 0.0043, Final residual = 1.55e-07, No Iterations 3
+time step continuity errors : sum local = 2.36e-10, global = 1.42e-12, cumulative = 3.27e-11
+PIMPLE: iteration 2
+DILUPBiCGStab:  Solving for Ux, Initial residual = 0.0003, Final residual = 1.20e-06, No Iterations 2
+DILUPBiCGStab:  Solving for Uy, Initial residual = 0.0002, Final residual = 1.05e-06, No Iterations 2
+DILUPBiCGStab:  Solving for Uz, Initial residual = 0.0002, Final residual = 9.10e-07, No Iterations 2
+GAMG:  Solving for p, Initial residual = 0.0011, Final residual = 4.30e-08, No Iterations 3
+time step continuity errors : sum local = 6.60e-11, global = 3.90e-13, cumulative = 3.31e-11
+smoothSolver:  Solving for k, Initial residual = 0.0004, Final residual = 1.60e-06, No Iterations 2
+smoothSolver:  Solving for omega, Initial residual = 0.0003, Final residual = 1.20e-06, No Iterations 2
+ExecutionTime = 0.62 s  ClockTime = 0 s
+
+End

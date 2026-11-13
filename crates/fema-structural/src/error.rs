@@ -18,11 +18,9 @@ pub enum StructuralError {
     /// Sparse factorization / solve error.
     #[error(transparent)]
     Solver(#[from] SolverError),
-    // TODO(M0-17): change to `Group(#[from] fema_core::groups::GroupError)` once
-    // `GroupError` exists in `fema-core`; until then the message is carried as a String.
-    /// Group resolution error (temporary String form until `GroupError` exists).
-    #[error("group error: {0}")]
-    Group(String),
+    /// Group resolution error (from `fema_core::groups`; contracts §17/§3).
+    #[error(transparent)]
+    Group(#[from] fema_core::groups::GroupError),
     /// A material lacks a property that this analysis needs.
     #[error("material '{material}' is missing property '{property}' (needed for {needed_for})")]
     MissingProperty {

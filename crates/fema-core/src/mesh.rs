@@ -153,16 +153,25 @@ impl Mesh {
 
     /// Flips negatively oriented tetrahedra with `TET10_FLIP` and returns the
     /// number flipped.
-    pub fn fix_orientation(&mut self) -> usize {
+    ///
+    /// # Errors
+    /// [`MeshError::IndexOutOfRange`] when a tetrahedron references a node
+    /// outside [`Mesh::nodes`] (the corner volumes cannot be computed then).
+    pub fn fix_orientation(&mut self) -> Result<usize, MeshError> {
         let mut flipped = 0;
         for e in 0..self.tets.len() {
+            let tet = self.tets[e];
+            // Check the indices before the corner volume is computed: an
+            // unvalidated mesh must not panic here.
+            for &index in &tet {
+                self.check_node_index(index, "tet")?;
+            }
             if self.tet_corner_volume(e as ElemIdx) < 0.0 {
-                let old = self.tets[e];
-                self.tets[e] = std::array::from_fn(|i| old[TET10_FLIP[i]]);
+                self.tets[e] = std::array::from_fn(|i| tet[TET10_FLIP[i]]);
                 flipped += 1;
             }
         }
-        flipped
+        Ok(flipped)
     }
 
     /// Links every triangle to a tetrahedron face by its corner-node set and
@@ -242,8 +251,12 @@ impl Mesh {
     }
 
     /// Fixes tetrahedron orientation and then links and orients boundary triangles.
+    ///
+    /// # Errors
+    /// [`MeshError::IndexOutOfRange`] when the mesh references nodes outside
+    /// [`Mesh::nodes`]; the mesh is left untouched in that case.
     pub fn normalize(&mut self) -> Result<(), MeshError> {
-        self.fix_orientation();
+        self.fix_orientation()?;
         self.link_boundary()
     }
 
@@ -369,10 +382,35 @@ mod tests {
             epsilon = f64::EPSILON
         );
 
-        assert_eq!(mesh.fix_orientation(), 1);
+        assert_eq!(mesh.fix_orientation().expect("valid mesh"), 1);
         assert_relative_eq!(mesh.tet_corner_volume(0), 1.0 / 6.0, epsilon = f64::EPSILON);
         assert_eq!(mesh.tets[0], old);
-        assert_eq!(mesh.fix_orientation(), 0);
+        assert_eq!(mesh.fix_orientation().expect("valid mesh"), 0);
+    }
+
+    #[test]
+    fn normalize_rejects_a_mesh_with_out_of_range_node_indices() {
+        // An unvalidated mesh must not panic: the node index is out of range,
+        // so the corner volume cannot be computed.
+        let mut mesh = reference_mesh();
+        mesh.tets[0][0] = 42;
+
+        assert!(matches!(
+            mesh.normalize(),
+            Err(MeshError::IndexOutOfRange {
+                index: 42,
+                n_nodes: 10,
+                what: "tet"
+            })
+        ));
+        assert!(matches!(
+            mesh.fix_orientation(),
+            Err(MeshError::IndexOutOfRange {
+                index: 42,
+                n_nodes: 10,
+                what: "tet"
+            })
+        ));
     }
 
     #[test]

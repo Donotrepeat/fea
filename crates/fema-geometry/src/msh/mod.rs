@@ -9,6 +9,12 @@
 //! §2.1: Gmsh nodes 8 and 9, 0-based, are swapped relative to our internal
 //! order). Conversion happens downstream in the mesh importer (M1-25);
 //! [`write_msh_tet10`] converts back to Gmsh order on output.
+//!
+//! [`read_msh`] inspects the raw bytes before decoding them, so a binary MSH
+//! file is reported as [`MshError::BinaryNotSupported`] instead of an I/O or
+//! UTF-8 error, and it attaches the file path to every parse error it
+//! returns ([`MshError::InFile`]). [`parse_msh`] stays usable for in-memory
+//! text and reports errors without a path.
 
 pub mod parse;
 
@@ -204,5 +210,26 @@ pub enum MshError {
         line: usize,
         /// The unresolvable Gmsh element type id.
         element_type: u64,
+    },
+
+    /// A parse error that occurred while reading a specific file.
+    ///
+    /// Wraps the underlying error and adds the path of the file it came from,
+    /// so the user learns *which* file is broken. Produced by [`read_msh`];
+    /// [`parse_msh`] reports the bare error instead.
+    #[error("{path}: {source}")]
+    InFile {
+        /// Path of the file being parsed.
+        path: PathBuf,
+        /// The underlying parse error.
+        #[source]
+        source: Box<MshError>,
+    },
+
+    /// The file is not valid UTF-8; MSH 4.1 files must be ASCII text.
+    #[error(".msh file {path} is not valid UTF-8; only ASCII MSH files are supported")]
+    NotUtf8 {
+        /// Path of the offending file.
+        path: PathBuf,
     },
 }

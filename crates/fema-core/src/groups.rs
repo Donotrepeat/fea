@@ -6,6 +6,7 @@
 //! M0-16, which extends this module.
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::ids::EntityTag;
 
@@ -40,4 +41,37 @@ impl GroupDef {
             && self.edges.is_empty()
             && self.vertices.is_empty()
     }
+}
+
+/// Errors from group resolution against a mesh (contracts §3).
+///
+/// The resolution step itself (`resolve_groups`, `ResolvedGroup`, `ResolvedGroups`)
+/// is task M0-16; the error type is defined here already so downstream crates can
+/// depend on it without a later public type migration.
+#[derive(Debug, Error)]
+pub enum GroupError {
+    /// A group name was referenced but not defined in the case's `[groups]`.
+    #[error("unknown group '{name}'{}", suggestion.as_ref().map(|s| format!(" (did you mean '{s}'?)")).unwrap_or_default())]
+    Unknown {
+        /// Group name that was not found.
+        name: String,
+        /// Closest defined group name, if any.
+        suggestion: Option<String>,
+    },
+    /// The group references a CAD entity whose tag does not exist in the mesh.
+    #[error("group '{group}' references {kind} {tag} which does not exist in the mesh")]
+    MissingEntity {
+        /// Name of the offending group.
+        group: String,
+        /// Entity kind, e.g. `"volume"`, `"face"`, `"edge"`, `"vertex"`.
+        kind: &'static str,
+        /// CAD entity tag that does not exist in the mesh (at least 1).
+        tag: EntityTag,
+    },
+    /// The group resolved to zero entities, which an analysis cannot use.
+    #[error("group '{0}' is empty")]
+    Empty(
+        /// Name of the empty group.
+        String,
+    ),
 }

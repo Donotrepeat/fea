@@ -1,0 +1,28 @@
+Build  : 9d6d4a9c789f on Linux
+Exec   : simpleFoam
+Date   : Oct 31 2026
+Time   : Oct 31 2026
+Host   : localhost
+PID    : 3456
+
+Create time
+
+Create mesh for time = 0
+
+Reading field p
+
+Time = 1
+
+smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 1.00e-02, No Iterations 5
+GAMG:  Solving for p, Initial residual = 0.9, Final residual = 2.00e-02, No Iterations 5
+
+--> FOAM FATAL IO ERROR (file: /tmp/case/system/fvSolution)
+Cannot find "solver" entry in "solvers" sub-dictionary
+
+file: /tmp/case/system/fvSolution
+
+
+From function const Foam::dictionary& Foam::fvSolution::solver(const Foam::word&)
+in file cfdTools/general/fvOptions/fvSolution.C at line 42.
+
+FOAM exiting

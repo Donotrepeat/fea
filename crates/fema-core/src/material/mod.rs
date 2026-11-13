@@ -10,6 +10,8 @@ pub mod record;
 pub use library::{BUILTIN_NAMES, MaterialLibrary, MaterialSource};
 pub use record::{Conductivity, ElasticModel, MaterialFile, MaterialRecord, NamedMaterialRecord};
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::Vec3;
@@ -136,6 +138,15 @@ pub enum MaterialError {
     /// I/O failure while reading a material file.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// An error raised while loading a material file; carries the path of
+    /// that file so the user knows which file to fix.
+    #[error("material file '{path}': {source}")]
+    InFile {
+        /// Path of the material file the error came from.
+        path: PathBuf,
+        /// The error itself.
+        source: Box<MaterialError>,
+    },
 }
 
 /// Structural equality for tests; `Io` compares by display string since
@@ -156,6 +167,11 @@ impl PartialEq for MaterialError {
                     && suggestion.as_deref() == rhs.suggestion()
             }
             (Self::Io(l), Self::Io(r)) => l.to_string() == r.to_string(),
+            (Self::InFile { path, source }, rhs) => {
+                matches!(rhs, Self::InFile { .. })
+                    && path == rhs.path()
+                    && Some(source.as_ref()) == rhs.file_source()
+            }
             _ => false,
         }
     }
@@ -191,19 +207,33 @@ impl MaterialError {
             _ => None,
         }
     }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::InFile { path, .. } => path,
+            _ => Path::new(""),
+        }
+    }
+
+    fn file_source(&self) -> Option<&MaterialError> {
+        match self {
+            Self::InFile { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 impl Material {
     /// Validates a raw record and builds a [`Material`].
     ///
-    /// Rules: positive moduli/density/k/cp; isotropic −1 < ν < 0.5; orthotropic
-    /// compliance matrix positive definite (determinant factor
-    /// Δ = 1 − ν12ν21 − ν23ν32 − ν13ν31 − 2ν21ν32ν13 > 0, which together with
-    /// positive moduli also implies ν_ij² < E_i/E_j); 0 ≤ emissivity ≤ 1;
-    /// yield ≤ ultimate if both. Missing model-specific keys yield
-    /// [`MaterialError::Missing`]. The `model` key is optional only when no
-    /// elastic keys are present at all (thermal-only material); otherwise it
-    /// is required.
+    /// Rules: positive, finite moduli/density/k/cp; isotropic −1 < ν < 0.5;
+    /// orthotropic compliance matrix positive definite (all its principal
+    /// minors positive: the 2×2 minors give ν_ij² < E_i/E_j and the
+    /// determinant factor Δ = 1 − ν12ν21 − ν23ν32 − ν13ν31 − 2ν21ν32ν13 must
+    /// be > 0); 0 ≤ emissivity ≤ 1; yield ≤ ultimate if both. Missing
+    /// model-specific keys yield [`MaterialError::Missing`]. The `model` key is
+    /// optional only when no elastic keys are present at all (thermal-only
+    /// material); otherwise it is required.
     pub fn from_record(name: &str, rec: &MaterialRecord) -> Result<Material, MaterialError> {
         let elastic = match rec.model {
             Some(ElasticModel::Isotropic) => Some(Self::isotropic(name, rec)?),
@@ -264,13 +294,19 @@ impl Material {
             .map(|v| require_positive(name, "specific_heat", Some(v)))
             .transpose()?;
 
-        if let Some(emissivity) = rec.emissivity
-            && !(0.0..=1.0).contains(&emissivity)
-        {
-            return Err(MaterialError::Invalid {
-                name: name.to_owned(),
-                msg: format!("emissivity = {emissivity} out of range [0, 1]"),
-            });
+        if let Some(emissivity) = rec.emissivity {
+            if !emissivity.is_finite() {
+                return Err(MaterialError::Invalid {
+                    name: name.to_owned(),
+                    msg: format!("emissivity = {emissivity} must be finite"),
+                });
+            }
+            if !(0.0..=1.0).contains(&emissivity) {
+                return Err(MaterialError::Invalid {
+                    name: name.to_owned(),
+                    msg: format!("emissivity = {emissivity} out of range [0, 1]"),
+                });
+            }
         }
 
         Ok(Material {
@@ -298,6 +334,12 @@ impl Material {
         })?;
 
         require_positive_given(name, "youngs_modulus", youngs_modulus)?;
+        if !poisson_ratio.is_finite() {
+            return Err(MaterialError::Invalid {
+                name: name.to_owned(),
+                msg: format!("poisson_ratio = {poisson_ratio} must be finite"),
+            });
+        }
         if !(-1.0 < poisson_ratio && poisson_ratio < 0.5) {
             return Err(MaterialError::Invalid {
                 name: name.to_owned(),
@@ -339,6 +381,46 @@ impl Material {
         let nu21 = nu12 * e2 / e1;
         let nu32 = nu23 * e3 / e2;
         let nu31 = nu13 * e3 / e1;
+
+        // The compliance matrix
+        //
+        //     S = [ 1/E1   -ν12/E1  -ν13/E1 ]
+        //         [ -ν21/E2   1/E2   -ν23/E2 ]
+        //         [ -ν31/E3  -ν32/E3   1/E3  ]
+        //
+        // is symmetric, so it is positive definite exactly when *all* its
+        // principal minors are positive. The 1×1 minors are 1/E_i > 0 (already
+        // guaranteed by the positive, finite moduli above); the 2×2 minors are
+        // (1 − ν_ij·ν_ji)/(E_i·E_j) > 0, i.e. ν_ij² < E_i/E_j; and the
+        // determinant factor Δ below must be > 0.
+        //
+        // Δ > 0 alone is *not* sufficient: an indefinite matrix can have a
+        // positive determinant, so the 2×2 minors are checked as well.
+        for (prop, nu, ratio, ratio_name) in [
+            ("nu12", nu12, e1 / e2, "E1/E2"),
+            ("nu23", nu23, e2 / e3, "E2/E3"),
+            ("nu13", nu13, e1 / e3, "E1/E3"),
+        ] {
+            if !nu.is_finite() {
+                return Err(MaterialError::Invalid {
+                    name: name.to_owned(),
+                    msg: format!("{prop} = {nu} must be finite"),
+                });
+            }
+            // NaN compares false against everything, so the negated form is
+            // deliberate: a NaN Poisson's ratio must be rejected too.
+            #[allow(clippy::neg_cmp_op_on_partial_ord)]
+            if !(nu * nu < ratio) {
+                return Err(MaterialError::Invalid {
+                    name: name.to_owned(),
+                    msg: format!(
+                        "compliance matrix is not positive definite: {prop}^2 = {} must be less than {ratio_name} = {ratio}",
+                        nu * nu
+                    ),
+                });
+            }
+        }
+
         let det = 1.0 - nu12 * nu21 - nu23 * nu32 - nu13 * nu31 - 2.0 * nu21 * nu32 * nu13;
         // NaN determinant passes no positive-definiteness test, so the negated
         // comparison is deliberate.
@@ -346,7 +428,9 @@ impl Material {
         if !(det > 0.0) {
             return Err(MaterialError::Invalid {
                 name: name.to_owned(),
-                msg: format!("compliance matrix is not positive definite ({det:.6} <= 0)"),
+                msg: format!(
+                    "compliance matrix is not positive definite (determinant factor {det:.6} <= 0)"
+                ),
             });
         }
         Ok(Elastic::Orthotropic {
@@ -468,12 +552,21 @@ fn require_positive(
     require_positive_given(name, prop, value)
 }
 
-/// Validates a property known to be present to be positive.
+/// Validates a property known to be present to be positive and finite.
 fn require_positive_given(
     name: &str,
     prop: &'static str,
     value: f64,
 ) -> Result<f64, MaterialError> {
+    // `+inf` compares greater than zero, so the finiteness check must come
+    // first: an infinite modulus or density would poison every downstream
+    // matrix with `inf`/`NaN`.
+    if !value.is_finite() {
+        return Err(MaterialError::Invalid {
+            name: name.to_owned(),
+            msg: format!("{prop} = {value} must be finite"),
+        });
+    }
     if value > 0.0 {
         return Ok(value);
     }
@@ -656,6 +749,143 @@ mod tests {
         rec.nu23 = Some(-0.3);
         rec.nu13 = Some(-0.3);
         assert!(Material::from_record("CFRP", &rec).is_ok());
+    }
+
+    #[test]
+    fn indefinite_orthotropic_compliance_matrix_is_rejected() {
+        // Equal moduli with these Poisson's ratios give a positive
+        // determinant factor (Δ ≈ 0.064 > 0), but the compliance matrix has
+        // two negative eigenvalues: ν12² = 1.864 > E1/E2 = 1 breaks the 2×2
+        // principal minors. Checking Δ alone would accept this material.
+        let mut rec = cfrp();
+        rec.e1 = Some(10e9);
+        rec.e2 = Some(10e9);
+        rec.e3 = Some(10e9);
+        rec.nu12 = Some(1.365392291);
+        rec.nu23 = Some(1.490621563);
+        rec.nu13 = Some(-1.039389191);
+
+        // Sanity check: the determinant factor alone would pass.
+        let (nu12, nu23, nu13) = (rec.nu12.unwrap(), rec.nu23.unwrap(), rec.nu13.unwrap());
+        let det = 1.0 - nu12 * nu12 - nu23 * nu23 - nu13 * nu13 - 2.0 * nu12 * nu23 * nu13;
+        assert!(
+            det > 0.0,
+            "the counter-example must have a positive Δ ({det})"
+        );
+
+        let err = Material::from_record("CFRP", &rec).unwrap_err();
+        let MaterialError::Invalid { msg, .. } = err else {
+            panic!("expected an invalid-material error");
+        };
+        assert!(
+            msg.contains("positive definite"),
+            "the error must say the compliance matrix is not positive definite: {msg}"
+        );
+        assert!(
+            msg.contains("nu12"),
+            "the error must name the offending Poisson's ratio: {msg}"
+        );
+    }
+
+    #[test]
+    fn orthotropic_poisson_ratios_beyond_the_modulus_ratio_are_rejected() {
+        // ν12² = 4 > E1/E2 = 1: the 2×2 principal minor of the compliance
+        // matrix is negative even though Δ > 0.
+        let mut rec = cfrp();
+        rec.e1 = Some(10e9);
+        rec.e2 = Some(10e9);
+        rec.e3 = Some(10e9);
+        rec.nu12 = Some(2.0);
+        rec.nu23 = Some(0.3);
+        rec.nu13 = Some(0.3);
+        let err = Material::from_record("CFRP", &rec).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Invalid { msg, .. } if msg.contains("nu12")),
+            "the error must name nu12: {err:?}"
+        );
+    }
+
+    #[test]
+    fn infinite_properties_are_rejected() {
+        // `+inf` compares greater than zero, so it must be rejected
+        // explicitly: it would poison every downstream matrix.
+        let mut rec = aluminium();
+        rec.youngs_modulus = Some(f64::INFINITY);
+        let err = Material::from_record("Al", &rec).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Invalid { msg, .. }
+                if msg.contains("youngs_modulus") && msg.contains("finite")),
+            "expected a finite youngs_modulus error, got {err:?}"
+        );
+
+        let mut rec = aluminium();
+        rec.density = Some(f64::INFINITY);
+        let err = Material::from_record("Al", &rec).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Invalid { msg, .. }
+                if msg.contains("density") && msg.contains("finite")),
+            "expected a finite density error, got {err:?}"
+        );
+
+        let mut rec = aluminium();
+        rec.conductivity = Some(Conductivity::Isotropic(f64::INFINITY));
+        let err = Material::from_record("Al", &rec).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Invalid { msg, .. }
+                if msg.contains("conductivity") && msg.contains("finite")),
+            "expected a finite conductivity error, got {err:?}"
+        );
+
+        let mut rec = aluminium();
+        rec.specific_heat = Some(f64::INFINITY);
+        let err = Material::from_record("Al", &rec).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Invalid { msg, .. }
+                if msg.contains("specific_heat") && msg.contains("finite")),
+            "expected a finite specific_heat error, got {err:?}"
+        );
+
+        // Both strengths are infinite, so the yield ≤ ultimate comparison
+        // holds and the finiteness check is the one that must fire.
+        let mut rec = aluminium();
+        rec.yield_strength = Some(f64::INFINITY);
+        rec.ultimate_strength = Some(f64::INFINITY);
+        let err = Material::from_record("Al", &rec).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Invalid { msg, .. }
+                if msg.contains("yield_strength") && msg.contains("finite")),
+            "expected a finite yield_strength error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn non_finite_bounded_properties_are_rejected() {
+        let mut rec = aluminium();
+        rec.emissivity = Some(f64::INFINITY);
+        let err = Material::from_record("Al", &rec).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Invalid { msg, .. }
+                if msg.contains("emissivity") && msg.contains("finite")),
+            "expected a finite emissivity error, got {err:?}"
+        );
+
+        let mut rec = aluminium();
+        rec.poisson_ratio = Some(f64::INFINITY);
+        let err = Material::from_record("Al", &rec).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Invalid { msg, .. }
+                if msg.contains("poisson_ratio") && msg.contains("finite")),
+            "expected a finite poisson_ratio error, got {err:?}"
+        );
+
+        let mut rec = cfrp();
+        rec.nu12 = Some(f64::INFINITY);
+        let err = Material::from_record("CFRP", &rec).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Invalid { msg, .. }
+                if msg.contains("nu12") && msg.contains("finite")),
+            "expected a finite nu12 error, got {err:?}"
+        );
     }
 
     #[test]

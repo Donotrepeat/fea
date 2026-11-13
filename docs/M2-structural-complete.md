@@ -398,11 +398,12 @@ reports, the CalculiX cross-checks, and pipeline/CLI wiring for all of it. Read
   CAD face tag of the source tri (from Mesh::tri_face).
 - **Acceptance criteria / tests:** Colormap monotonic channels on [0,1], endpoints:
   Viridis(0) ≈ (68,1,84), Viridis(1) ≈ (253,231,37) ±3; Turbo(0) ≈ (48,18,59),
-  Turbo(1) ≈ (165,0,38)-ish (assert against committed table itself for exactness —
-  test the SAMPLE function against the table, and the table endpoints against the
-  published values). CoolWarm(0.5) is neutral grey. `extract_skin` on the testkit box
-  (2×2×2 cells): 24 sub-triangles·… exact face count 24 Tri6 → 96 linear tris, 25
-  unique vertices, node_of_vertex maps to real mesh nodes. Orientation: every
+  Turbo(1) ≈ (122,4,3) per the published Google Turbo table (assert against the
+  committed table itself for exactness — test the SAMPLE function against the table,
+  and the table endpoints against the published values). CoolWarm(0.5) is neutral
+  grey. `extract_skin` on the testkit box (2×2×2 cells): exact face count 48 Tri6 →
+  192 linear tris, 98 unique vertices (6 sides × 2×2 quads × 2 tris each),
+  node_of_vertex maps to real mesh nodes. Orientation: every
   triangle normal points away from its parent tet centroid (dot(normal, v − centroid) > 0).
 - **Out of scope:** Slicing (M4-07), rasterizer (M2-13).
 

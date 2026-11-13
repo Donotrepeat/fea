@@ -64,13 +64,23 @@ pub struct InletTurbulence {
 /// * `nu` — kinematic viscosity ν [m²/s] of the fluid (used for ν_t)
 ///
 /// Non-positive or non-finite `intensity`/`length`/`u_ref` yield all-zero
-/// quantities and a [`tracing::warn!`]; zero inputs are treated as "omitted"
-/// by [`inlet_turbulence_checked`], which applies the documented defaults.
+/// *derived* quantities (`k`, `ε`, `ω`, `ν_t`) and a [`tracing::warn!`];
+/// zero inputs are treated as "omitted" by [`inlet_turbulence_checked`], which
+/// applies the documented defaults.
+///
+/// The reported `intensity` and `length` are always the values that were
+/// actually used (they are zero only when they are themselves invalid), so
+/// the caller can still see which turbulence specification was applied even
+/// when the derived quantities are zero.
 pub fn inlet_turbulence(u_ref: f64, intensity: f64, length: f64, nu: f64) -> InletTurbulence {
     if !(nu.is_finite() && nu > 0.0) {
         warn!(nu, "inlet kinematic viscosity ν is not positive/finite");
     }
     let valid = |v: f64| v.is_finite() && v > 0.0;
+    // The intensity and the length that were used are reported even when the
+    // reference velocity is invalid (only the derived quantities are zero).
+    let used_intensity = if valid(intensity) { intensity } else { 0.0 };
+    let used_length = if valid(length) { length } else { 0.0 };
     if !valid(u_ref) || !valid(intensity) || !valid(length) {
         warn!(
             u_ref,
@@ -81,8 +91,8 @@ pub fn inlet_turbulence(u_ref: f64, intensity: f64, length: f64, nu: f64) -> Inl
             epsilon: 0.0,
             omega: 0.0,
             nut: 0.0,
-            intensity: 0.0,
-            length: 0.0,
+            intensity: used_intensity,
+            length: used_length,
         };
     }
 
@@ -121,7 +131,12 @@ pub fn inlet_turbulence(u_ref: f64, intensity: f64, length: f64, nu: f64) -> Inl
 ///
 /// Returns the quantities together with a list of human-readable warnings:
 ///
-/// - ν_t/ν outside the sanity range [1, 1000] at the inlet
+/// - an invalid (non-positive/non-finite) reference velocity `u_ref`: the
+///   turbulence quantities are zero, but the resolved `intensity` and
+///   `length` are still reported
+/// - ν_t/ν outside the sanity range [1, 1000] at the inlet (skipped when
+///   ν_t is zero because the input was invalid — the ratio would be
+///   meaningless)
 /// - non-positive/non-finite ν (kept as-is; OpenFOAM will reject the case)
 /// - `L_char` unset (≤ 0) while the length default was needed (assumed 1.0 m)
 ///
@@ -155,13 +170,24 @@ pub fn inlet_turbulence_checked(
 
     let turb = inlet_turbulence(u_ref, intensity, length, nu);
 
+    if !(u_ref.is_finite() && u_ref > 0.0) {
+        warnings.push(format!(
+            "inlet reference velocity u_ref = {u_ref} is not positive/finite; \
+             the inlet turbulence quantities are zero"
+        ));
+    }
+
     if nu.is_finite() && nu > 0.0 {
-        let ratio = turb.nut / nu;
-        if !(1.0..=1000.0).contains(&ratio) {
-            warnings.push(format!(
-                "inlet turbulent-to-laminar viscosity ratio ν_t/ν = {ratio:.3} \
-                 outside the sanity range [1, 1000]"
-            ));
+        // A zero ν_t means the input was invalid (already reported above);
+        // the ratio check would only produce a misleading warning.
+        if turb.nut > 0.0 {
+            let ratio = turb.nut / nu;
+            if !(1.0..=1000.0).contains(&ratio) {
+                warnings.push(format!(
+                    "inlet turbulent-to-laminar viscosity ratio ν_t/ν = {ratio:.3} \
+                     outside the sanity range [1, 1000]"
+                ));
+            }
         }
     } else {
         warnings.push(format!("inlet kinematic viscosity ν = {nu} is not usable"));
@@ -255,7 +281,8 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("ν"));
 
-        // Fully invalid input to the pure fn stays NaN-free.
+        // Fully invalid input to the pure fn stays NaN-free; the intensity and
+        // the length that were used are still reported.
         let t = inlet_turbulence(0.0, 0.05, 0.1, 1.0);
         assert_eq!(
             t,
@@ -264,9 +291,36 @@ mod tests {
                 epsilon: 0.0,
                 omega: 0.0,
                 nut: 0.0,
-                intensity: 0.0,
-                length: 0.0,
+                intensity: 0.05,
+                length: 0.1,
             }
+        );
+    }
+
+    /// An invalid reference velocity is reported, and the resolved intensity
+    /// and length survive it (no misleading ν_t/ν warning).
+    #[test]
+    fn invalid_reference_velocity_is_reported_without_a_ratio_warning() {
+        let (t, warnings) = inlet_turbulence_checked(0.0, None, None, 1.0, 0.01);
+
+        // The defaults that `inlet_turbulence_checked` resolved are reported.
+        assert_relative_eq!(t.intensity, DEFAULT_INTENSITY, epsilon = 1e-12);
+        assert_relative_eq!(t.length, DEFAULT_LENGTH_FRACTION * 1.0, epsilon = 1e-12);
+
+        // The derived quantities are zero (no usable reference velocity).
+        assert_eq!(t.k, 0.0);
+        assert_eq!(t.epsilon, 0.0);
+        assert_eq!(t.omega, 0.0);
+        assert_eq!(t.nut, 0.0);
+
+        assert_eq!(warnings.len(), 1, "unexpected warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("u_ref"),
+            "the invalid reference velocity must be reported: {warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("ν_t/ν")),
+            "no viscosity-ratio warning for an invalid u_ref: {warnings:?}"
         );
     }
 }

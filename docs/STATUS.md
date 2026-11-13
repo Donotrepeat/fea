@@ -1,5 +1,17 @@
 # FEMA — Task Status
 
+> **2026-11-12 code-review remediation:** all 34 findings from `docs/code-review-findings.md`
+> were fixed across fema-core, fema-geometry, fema-fem, fema-post, fema-cfd, fema-gui, and
+> docs (contracts §13 FluidProperties disambiguation, README wave-3 list, task-doc reference
+> numbers). Notable API changes: `Mesh::fix_orientation() -> Result<usize, MeshError>`,
+> `ProcessError::Failed` gained `signal: Option<i32>`, `StructuralError::Group(GroupError)`,
+> `ElementMaterials`/`ResolvedMaterial` moved to `fema_core::assign`,
+> `GeometryError::StlNotWatertight` gained `inconsistent_edges`, MSH errors gained
+> `InFile`/`NotUtf8` variants, unknown keys in material records are now parse errors,
+> `DofMap::reduce_vector` asserts length, `tie()` rejects empty master lists, and
+> `safety_factor`/`von_mises` propagate NaN instead of failing open. GUI: `Camera::fit_with_aspect`
+> added (portrait-view clipping fix) and `pan()`/`ray_through()` gained degenerate-input guards.
+
 | ID | Status | Notes |
 |---|---|---|
 | M0-01 | done | 14-crate Rust 2024 workspace, dependencies/features, and all module stubs; all acceptance checks pass (MSRV 1.95) |
@@ -8,7 +20,7 @@
 | M0-04 | done | Mesh model, topology constants, orientation/boundary linking, validation tests |
 | M0-05 | done | MaterialRecord/Conductivity/Elastic/Material + library container with builtins file, jaro-winkler suggest, user overlay; tests |
 | M0-06 | done | Full contracts §5 schema, CaseError, LoadedCase::load/results_dir, 3 fixtures + 14 parse tests; validate/write stubbed for M0-07/M0-08 |
-| M0-07 | in-progress | Wave 5 dispatched |
+| M0-07 | done | Case::validate with 11 rule groups, path-addressed diagnostics, jaro-winkler suggestions; 48 tests |
 | M0-08 | todo | |
 | M0-09 | done | Progress events, sinks, CancelToken, RunContext; ToolPaths minimal until M0-10 |
 | M0-10 | done | FemaConfig + ToolPaths::detect/detect_with (env > config > which), require with actionable messages, version probes |
@@ -22,7 +34,7 @@
 | M1-01 | done | Tet4/Tet14 and Tri3/Tri6 quadrature with full polynomial-exactness tests |
 | M1-02 | done | Tet10 n/dn with compile-time edge-table derivation, Kronecker/PoU/FD/linear-field tests |
 | M1-03 | done | Tri6 n/dn/Tri6Point/tri6_point, crate-root re-exports, flat/curved patch tests |
-| M1-04 | in-progress | Wave 5 dispatched |
+| M1-04 | done | Tet10Point/tet10_point/tet10_volume (tet14), gather, FemError::at_elem pinned by test |
 | M1-05 | done | DofMap/builder with Free/Prescribed/Linear, virtual DOFs, conflict tests; FemError extracted early (M1-04 owns it) |
 | M1-06 | done | Two-pass parallel SparsityPattern::build with per-thread markers, linear-dof masters, symmetric+diagonal box test |
 | M1-07 | todo | |
@@ -60,7 +72,7 @@
 | M2-03 | todo | |
 | M2-04 | todo | |
 | M2-05 | todo | |
-| M2-06 | in-progress | Wave 5 dispatched |
+| M2-06 | done | orthotropic_d (compliance inversion, PD validation) + rotate_d with Bond matrix verified against tensor rotation |
 | M2-07 | todo | |
 | M2-08 | todo | |
 | M2-09 | todo | |
@@ -127,8 +139,8 @@
 | M4-24 | todo | |
 | M4-25 | todo | |
 | M4-26 | todo | |
-| M5-01 | done | FoamDict AST/renderer with v2312 banner, formatting and snapshot tests |
-| M5-02 | in-progress | Wave 5 dispatched |
+| M5-01 | done | FoamDict AST/renderer with v2312 banner, formatting and snapshot tests; test-openfoam-gated foamDictionary -expand parity test added in review pass |
+| M5-02 | done | OpenfoamEnv discover/run_cmd/version with v2312 gate, process-group cancellation, gated blockMesh test |
 | M5-03 | todo | |
 | M5-04 | todo | |
 | M5-05 | todo | |

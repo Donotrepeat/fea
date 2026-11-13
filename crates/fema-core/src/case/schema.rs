@@ -9,10 +9,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::groups::GroupDef;
 use crate::ids::Vec3;
+use crate::material::record::{read_record_field, unknown_key_message};
 use crate::material::{MaterialRecord, Orientation};
 
 use super::CaseError;
@@ -224,9 +226,12 @@ pub struct RefineSpec {
 
 /// One `[[material]]` table: a named record assigned to volume groups.
 ///
-/// There is no `deny_unknown_fields` here because the record is flattened
-/// into [`crate::material::MaterialRecord`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Unknown keys are rejected (a misspelled `group = [...]` would otherwise be
+/// dropped, leaving an empty `groups` list, i.e. the implicit "all" volume
+/// group). `#[serde(deny_unknown_fields)]` cannot be used here because the
+/// record is flattened into [`crate::material::MaterialRecord`]; the custom
+/// deserializer below therefore walks the raw key/value map itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MaterialAssignment {
     /// Material name for library lookup (or the inline definition's name).
     pub name: String,
@@ -239,6 +244,69 @@ pub struct MaterialAssignment {
     /// Material properties; an inline definition when `model` is present.
     #[serde(flatten)]
     pub properties: MaterialRecord,
+}
+
+impl<'de> Deserialize<'de> for MaterialAssignment {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // `deserialize_map` (not `deserialize_struct`) is deliberate: it makes
+        // serde hand over *every* key of the table, so unknown ones can be
+        // rejected instead of being silently dropped.
+        deserializer.deserialize_map(MaterialAssignmentVisitor)
+    }
+}
+
+/// Visitor for one `[[material]]` table of a case file.
+struct MaterialAssignmentVisitor;
+
+/// The assignment keys of a `[[material]]` table of a case file (the
+/// material-record keys are listed by the material module).
+const ASSIGNMENT_KEYS: &[&str] = &["name", "groups", "orientation"];
+
+impl<'de> Visitor<'de> for MaterialAssignmentVisitor {
+    type Value = MaterialAssignment;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a material assignment table")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut name: Option<String> = None;
+        let mut groups: Vec<String> = Vec::new();
+        let mut orientation: Option<Orientation> = None;
+        let mut properties = MaterialRecord::default();
+        let mut unknown: Option<String> = None;
+
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "name" => name = Some(map.next_value()?),
+                "groups" => groups = map.next_value()?,
+                "orientation" => orientation = Some(map.next_value()?),
+                _ => {
+                    if !read_record_field(&mut map, &key, &mut properties)? {
+                        if unknown.is_none() {
+                            unknown = Some(key);
+                        }
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+            }
+        }
+
+        if let Some(key) = unknown {
+            return Err(A::Error::custom(unknown_key_message(
+                &key,
+                name.as_deref(),
+                ASSIGNMENT_KEYS,
+            )));
+        }
+        let name = name.ok_or_else(|| A::Error::missing_field("name"))?;
+        Ok(MaterialAssignment {
+            name,
+            groups,
+            orientation,
+            properties,
+        })
+    }
 }
 
 /// Boundary condition, tagged by the case file key `type`.

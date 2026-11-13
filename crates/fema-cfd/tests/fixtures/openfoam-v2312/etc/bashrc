@@ -1,0 +1,7 @@
+# Fake OpenFOAM `etc/bashrc` for fema-cfd tests (no real OpenFOAM required).
+#
+# Sourced through `bash -c "source <this> >/dev/null 2>&1 && <cmd>"` (see
+# fema_core::process::bash_with_env), so anything it prints is discarded; the
+# tests observe the exported variables instead.
+export WM_PROJECT_VERSION=v2312
+export WM_PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

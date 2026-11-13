@@ -23,7 +23,8 @@ pub enum GeometryError {
     FileNotFound(PathBuf),
     /// The STL surface mesh is not closed and watertight.
     #[error(
-        "STL is not watertight: {open_edges} open edges, {nonmanifold_edges} non-manifold edges{example}; \
+        "STL is not watertight: {open_edges} open edges, {nonmanifold_edges} non-manifold edges, \
+         {inconsistent_edges} inconsistently oriented edges{example}; \
          repair the mesh (e.g. in your CAD/mesh tool) and export again"
     )]
     StlNotWatertight {
@@ -31,10 +32,14 @@ pub enum GeometryError {
         open_edges: usize,
         /// Number of edges used by more than two triangles.
         nonmanifold_edges: usize,
+        /// Number of edges used twice in the same direction (inconsistent
+        /// orientation).
+        inconsistent_edges: usize,
         /// Pre-formatted " (e.g. near (x, y, z))" hint or an empty string.
         example: String,
     },
-    /// The STL file could not be interpreted (neither binary nor ASCII, truncated, ...).
+    /// The STL file could not be interpreted (neither binary nor ASCII, truncated, ...)
+    /// or the mesh data handed to the writer is invalid.
     #[error("invalid STL data in {path}: {message}")]
     StlParse {
         /// Path of the offending file.

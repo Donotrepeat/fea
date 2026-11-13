@@ -6,10 +6,13 @@
 //! constitutive matrix is consequently written so that `σ = D · ε_voigt`
 //! with the shear rows on the diagonal, `D[3..6][3..6] = μ·I`.
 
-use fema_core::material::{Elastic, Material, MaterialSource, Orientation};
+use fema_core::material::Elastic;
+use fema_core::material::Material;
 use nalgebra::SMatrix;
 
 use crate::error::StructuralError;
+
+pub use fema_core::assign::{ElementMaterials, ResolvedMaterial};
 
 /// Voigt-ordered stress or strain vector (contracts §10).
 ///
@@ -109,6 +112,7 @@ pub fn orthotropic_d(el: &Elastic) -> Result<SMatrix<f64, 6, 6>, StructuralError
         ("g13", *g13),
     ] {
         // `!(v > 0.0)` also rejects NaN.
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(value > 0.0) {
             return Err(StructuralError::InvalidMaterial {
                 material: String::new(),
@@ -209,7 +213,6 @@ fn stress_bond_matrix(rot: &[[f64; 3]; 3]) -> SMatrix<f64, 6, 6> {
     a
 }
 
-
 /// Expands a Voigt stress vector `[σxx, σyy, σzz, σxy, σyz, σxz]` into the
 /// symmetric 3×3 Cauchy stress tensor.
 #[must_use]
@@ -222,44 +225,6 @@ pub fn voigt_stress_to_tensor(s: &Voigt6) -> [[f64; 3]; 3] {
 #[must_use]
 pub fn tensor_to_voigt_stress(t: &[[f64; 3]; 3]) -> Voigt6 {
     [t[0][0], t[1][1], t[2][2], t[0][1], t[1][2], t[0][2]]
-}
-
-/// One material assignment, resolved against the mesh — local stand-in for the
-/// contracts §4.3 container, which `fema-core::assign` will provide in M0-17.
-/// At that point this struct (and [`ElementMaterials`]) becomes a re-export of
-/// `fema_core::assign::ResolvedMaterial` / `::ElementMaterials`.
-#[derive(Debug, Clone)]
-pub struct ResolvedMaterial {
-    /// Validated material (contracts §4.2).
-    pub material: Material,
-    /// Optional local material axes for orthotropic properties.
-    pub orientation: Option<Orientation>,
-    /// Where the material definition came from.
-    pub source: MaterialSource,
-    /// Index into `Case::materials` of the assignment that produced this entry.
-    pub assignment_index: usize,
-}
-
-/// Per-element material resolution container — local stand-in for
-/// `fema_core::assign::ElementMaterials` (contracts §4.3; filled by M0-17).
-#[derive(Debug, Clone, Default)]
-pub struct ElementMaterials {
-    /// One entry per case `[[material]]` assignment; `tet_material` indexes into this.
-    pub materials: Vec<ResolvedMaterial>,
-    /// Material index (into `materials`) for each tet.
-    pub tet_material: Vec<u16>,
-}
-
-impl ElementMaterials {
-    /// Minimal constructor: `materials` in assignment order, `tet_material[e]`
-    /// = index into `materials` for tet `e`. The M0-17 resolution step fills it.
-    #[must_use]
-    pub fn new(materials: Vec<ResolvedMaterial>, tet_material: Vec<u16>) -> Self {
-        Self {
-            materials,
-            tet_material,
-        }
-    }
 }
 
 /// Constitutive matrices (in GLOBAL axes) for structural elements, one entry
@@ -329,7 +294,7 @@ pub fn d_of_material(material: &Material) -> Result<SMatrix<f64, 6, 6>, Structur
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
-    use fema_core::material::{ElasticModel, MaterialRecord};
+    use fema_core::material::{ElasticModel, MaterialRecord, MaterialSource};
     use nalgebra::SVector;
 
     /// σ = D·ε for the uniaxial strain state ε = [σ/E, −νσ/E, −νσ/E, 0, 0, 0]ᵀ.
@@ -511,7 +476,7 @@ mod tests {
     /// Rows = local axes in global coordinates, via the same `Orientation`
     /// helper M2-07 will use for real material orientations.
     fn orientation_rot(axis1: [f64; 3], axis2: [f64; 3]) -> [[f64; 3]; 3] {
-        Orientation { axis1, axis2 }
+        fema_core::material::Orientation { axis1, axis2 }
             .rotation()
             .expect("test axes are linearly independent")
     }
@@ -551,7 +516,10 @@ mod tests {
     #[test]
     fn bond_matrices_preserve_voigt_energy_pairing() {
         let rotations = [
-            ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], "identity"),
+            (
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                "identity",
+            ),
             ([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], "rx90"),
             (
                 orientation_rot([1.0, 2.0, -0.5], [0.3, 1.0, 2.0]),
@@ -608,7 +576,8 @@ mod tests {
                     d_ortho[(p, q)],
                     d_iso[(p, q)],
                     epsilon = scale * 1e-12,
-                    max_relative = 1e-9);
+                    max_relative = 1e-9
+                );
             }
         }
     }
@@ -642,7 +611,10 @@ mod tests {
     fn isotropic_d_invariant_under_rotation() {
         let d = isotropic_d(210.0e9, 0.3);
         let rotations = [
-            ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], "identity"),
+            (
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                "identity",
+            ),
             ([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], "rx90"),
             (
                 orientation_rot([1.0, 2.0, -0.5], [0.3, 1.0, 2.0]),
@@ -654,10 +626,13 @@ mod tests {
             let d_rot = rotate_d(&d, &rot);
             for p in 0..6 {
                 for q in 0..6 {
-                    assert_relative_eq!(
+                    let diff = (d_rot[(p, q)] - d[(p, q)]).abs();
+                    assert!(
+                        diff <= scale * 1e-12,
+                        "rotation {name} changed D[{p},{q}]: {} vs {}",
                         d_rot[(p, q)],
-                        d[(p, q)],
-                        epsilon = scale * 1e-12);
+                        d[(p, q)]
+                    );
                 }
             }
         }
@@ -695,10 +670,13 @@ mod tests {
             let predicted = d_g * SVector::<f64, 6>::from(eps_g);
             let scale = s_g.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
             for p in 0..6 {
-                assert_relative_eq!(
+                let diff = (predicted[p] - s_g[p]).abs();
+                assert!(
+                    diff <= scale * 1e-9,
+                    "rotation {name}: D_global·ε_global[{p}] = {} vs rotated tensor {}",
                     predicted[p],
-                    s_g[p],
-                    epsilon = scale * 1e-9);
+                    s_g[p]
+                );
             }
         }
     }
@@ -720,7 +698,8 @@ mod tests {
                 d_g[(p, q)],
                 value,
                 epsilon = scale * 1e-12,
-                max_relative = 1e-12);
+                max_relative = 1e-12
+            );
         };
         expect(0, 0, d_local[(2, 2)]); // global X carries material axis 3 (E₃)
         expect(2, 2, d_local[(0, 0)]); // global Z carries material axis 1 (E₁)

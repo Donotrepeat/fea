@@ -17,15 +17,107 @@ use super::{MshElementBlock, MshEntities, MshError, MshFile, is_supported, nodes
 
 /// Reads and parses an MSH 4.1 ASCII file from `path`.
 ///
+/// The raw bytes are inspected before they are decoded, so a binary MSH file
+/// is reported as [`MshError::BinaryNotSupported`] instead of an I/O or UTF-8
+/// error. Every parse error carries the path of the file it came from
+/// ([`MshError::InFile`]).
+///
 /// # Errors
-/// [`MshError::Io`] if the file cannot be read, plus whatever
-/// [`parse_msh`] reports.
+/// [`MshError::Io`] if the file cannot be read, [`MshError::BinaryNotSupported`]
+/// for binary files, [`MshError::NotUtf8`] for non-text files, plus whatever
+/// [`parse_msh`] reports (with the path attached).
 pub fn read_msh(path: &Path) -> Result<MshFile, MshError> {
-    let text = std::fs::read_to_string(path).map_err(|source| MshError::Io {
+    let bytes = std::fs::read(path).map_err(|source| MshError::Io {
         path: path.to_owned(),
         source,
     })?;
-    parse_msh(&text)
+
+    // Binary MSH files are not valid UTF-8, so the header must be inspected
+    // before decoding: the user deserves the dedicated diagnostic.
+    if mesh_format_file_type(&bytes) == Some(1) {
+        return Err(MshError::BinaryNotSupported);
+    }
+
+    let text = String::from_utf8(bytes).map_err(|_| MshError::NotUtf8 {
+        path: path.to_owned(),
+    })?;
+    parse_msh(&text).map_err(|source| match source {
+        // Already unambiguous on its own; keep the variant recognisable.
+        MshError::BinaryNotSupported => source,
+        other => MshError::InFile {
+            path: path.to_owned(),
+            source: Box::new(other),
+        },
+    })
+}
+
+/// Reads the MSH file type from the `$MeshFormat` header of `bytes`.
+///
+/// Both the ASCII header (the section name followed by a line
+/// `version file-type data-size`) and the MSH 4.1 binary preamble (which
+/// stores the section name as raw bytes) are recognised. `None` means the
+/// header could not be found or understood.
+fn mesh_format_file_type(bytes: &[u8]) -> Option<i32> {
+    binary_header_file_type(bytes).or_else(|| ascii_header_file_type(bytes))
+}
+
+/// Reads the file type from the MSH 4.1 binary preamble.
+///
+/// The preamble is `int one; int numTags; char tag[numTags]; int fileType;`,
+/// all little-endian; the section name is stored as plain characters.
+fn binary_header_file_type(bytes: &[u8]) -> Option<i32> {
+    const TAG: &[u8] = b"$MeshFormat";
+    let header_len = 4 + 4 + TAG.len() + 4;
+    if bytes.len() < header_len {
+        return None;
+    }
+    if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != 1 {
+        return None;
+    }
+    let num_tags = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    if num_tags != TAG.len() || &bytes[8..8 + TAG.len()] != TAG {
+        return None;
+    }
+    let offset = 8 + TAG.len();
+    Some(i32::from_le_bytes(
+        bytes[offset..offset + 4].try_into().ok()?,
+    ))
+}
+
+/// Reads the file type from an ASCII `$MeshFormat` header.
+///
+/// Only the head of the file is inspected; the section name is searched for
+/// and the line after it holds `version file-type data-size`.
+fn ascii_header_file_type(bytes: &[u8]) -> Option<i32> {
+    const TAG: &[u8] = b"$MeshFormat";
+    let head = &bytes[..bytes.len().min(4096)];
+    let start = find_subslice(head, TAG)? + TAG.len();
+    let mut cursor = start;
+    while cursor < head.len() && head[cursor] != b'\n' {
+        cursor += 1;
+    }
+    if cursor >= head.len() {
+        return None;
+    }
+    cursor += 1;
+    let line_end = head[cursor..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(head.len(), |offset| cursor + offset);
+    let line = std::str::from_utf8(&head[cursor..line_end]).ok()?;
+    let mut tokens = line.split_ascii_whitespace();
+    let _version = tokens.next()?;
+    tokens.next()?.parse::<i32>().ok()
+}
+
+/// Returns the index of the first occurrence of `needle` in `haystack`.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 /// Parses the MSH 4.1 ASCII subset described in contracts §8.1 from `text`.
@@ -33,6 +125,10 @@ pub fn read_msh(path: &Path) -> Result<MshFile, MshError> {
 /// Node tags are mapped to 0-based indices through a side table, so sparse
 /// tag spaces are fine. Tet10 blocks keep the Gmsh node order (contracts
 /// §2.1); binary files or other versions are rejected with clear errors.
+///
+/// A file must start with `$MeshFormat` and must contain at least one of the
+/// `$Nodes` and `$Elements` sections; an empty file is an error, not an empty
+/// [`MshFile`].
 ///
 /// # Errors
 /// [`MshError`] on malformed input: syntax errors carry the line, binary /
@@ -43,6 +139,8 @@ pub fn parse_msh(text: &str) -> Result<MshFile, MshError> {
     let mut file = MshFile::default();
     let mut node_tags: HashMap<u64, usize> = HashMap::new();
     let mut format_seen = false;
+    let mut nodes_seen = false;
+    let mut elements_seen = false;
 
     while let Some((token, line)) = cursor.next() {
         if !token.starts_with('$') {
@@ -64,10 +162,29 @@ pub fn parse_msh(text: &str) -> Result<MshFile, MshError> {
             }
             "$PhysicalNames" => parse_physical_names(&mut cursor, &mut file)?,
             "$Entities" => parse_entities(&mut cursor, &mut file)?,
-            "$Nodes" => parse_nodes(&mut cursor, &mut file, &mut node_tags)?,
-            "$Elements" => parse_elements(&mut cursor, &mut file, &node_tags)?,
+            "$Nodes" => {
+                parse_nodes(&mut cursor, &mut file, &mut node_tags)?;
+                nodes_seen = true;
+            }
+            "$Elements" => {
+                parse_elements(&mut cursor, &mut file, &node_tags)?;
+                elements_seen = true;
+            }
             section => skip_section(&mut cursor, section, line)?,
         }
+    }
+
+    if !format_seen {
+        return Err(MshError::Syntax {
+            line: cursor.line_no.max(1),
+            msg: "the file has no $MeshFormat section".to_owned(),
+        });
+    }
+    if !nodes_seen && !elements_seen {
+        return Err(MshError::Syntax {
+            line: cursor.line_no.max(1),
+            msg: "the file has neither a $Nodes nor an $Elements section".to_owned(),
+        });
     }
 
     Ok(file)
@@ -311,9 +428,9 @@ fn read_tags(cursor: &mut Cursor, what: &str) -> Result<Vec<i32>, MshError> {
 
 /// Parses the `$Nodes` section: tag → 0-based index per node plus coordinates.
 ///
-/// Parametric coordinates (one extra per node for dim 0, `dim` extra otherwise
-/// when `parametric = 1`) are skipped. Node tags may appear in any order and
-/// gaps are allowed.
+/// Parametric coordinates are skipped: MSH 4.1 writes `dim` extra coordinates
+/// per node when `parametric = 1`, and none at all for a point entity
+/// (`dim = 0`). Node tags may appear in any order and gaps are allowed.
 fn parse_nodes(
     cursor: &mut Cursor,
     file: &mut MshFile,
@@ -343,7 +460,8 @@ fn parse_nodes(
             });
         }
         let extras: u64 = if parametric == 1 {
-            u64::from(dim).max(1)
+            // MSH 4.1: `dim` extra coordinates per node, none for dim 0.
+            u64::from(dim)
         } else {
             0
         };
@@ -417,16 +535,29 @@ fn parse_elements(
         let (type_token, type_line) = cursor.expect("the element type of an element block")?;
         let element_type: u64 = parse_num(type_token, type_line, "the element type")?;
         let count = read_num::<u64>(cursor, "the number of elements in a block")?;
-        counted += count;
+        // The accumulated count must not wrap around: a malformed file could
+        // otherwise claim more elements than a `u64` can hold.
+        counted = counted.checked_add(count).ok_or(MshError::Syntax {
+            line: cursor.line_no,
+            msg: "the element blocks claim more elements than a 64-bit counter can hold".to_owned(),
+        })?;
 
-        let Some(nodes_per) = nodes_per_element(element_type as u32) else {
+        // Element types are `u32` in Gmsh; a larger id must not be truncated
+        // into a valid one (4294967298 would alias to TRI3).
+        let element_type_id =
+            u32::try_from(element_type).map_err(|_| MshError::UnknownElementType {
+                line: type_line,
+                element_type,
+            })?;
+
+        let Some(nodes_per) = nodes_per_element(element_type_id) else {
             // Without the node count we cannot consume the block's rows.
             return Err(MshError::UnknownElementType {
                 line: type_line,
                 element_type,
             });
         };
-        let supported = is_supported(element_type as u32);
+        let supported = is_supported(element_type_id);
         if !supported {
             warn!(
                 element_type,
@@ -439,7 +570,7 @@ fn parse_elements(
         let mut block = MshElementBlock {
             entity_dim: dim,
             entity_tag,
-            element_type: element_type as u32,
+            element_type: element_type_id,
             element_tags: Vec::new(),
             connectivity: Vec::new(),
         };
@@ -593,6 +724,8 @@ mod tests {
         let text = concat!(
             "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n",
             "$PhysicalNames\n2\n3 1 \"big volume\"\n2 7 \"side (b)\"\n$EndPhysicalNames\n",
+            "$Nodes\n1 1 1 1\n3 1 0 1\n1\n0 0 0\n$EndNodes\n",
+            "$Elements\n0 0 1 0\n$EndElements\n",
         );
         let file = parse_msh(text).expect("quoted names parse");
         assert_eq!(

@@ -11,9 +11,9 @@
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,14 @@ const POLL: Duration = Duration::from_millis(100);
 /// After killing a cancelled group, drain still-buffered lines for at most
 /// this long so `on_line` / the log file still see them.
 const DRAIN_AFTER_CANCEL: Duration = Duration::from_secs(1);
+/// After the child exited, drain still-buffered lines for at most this long.
+/// The bound matters: a descendant process may still hold the pipe open, and
+/// the run must not stall on it.
+const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(250);
+/// How long the reader threads are given to finish before they are detached
+/// (a thread blocked on a pipe held open by a descendant must not block the
+/// run forever).
+const JOIN_GRACE: Duration = Duration::from_millis(200);
 /// Length of [`ProcessOutput::stdout_tail`] / [`ProcessOutput::stderr_tail`].
 const TAIL_LINES: usize = 50;
 /// Number of lines in the tail of a [`ProcessError::Failed`].
@@ -67,7 +75,8 @@ pub enum StreamKind {
 /// Result of a run that exited successfully (contracts §7).
 #[derive(Debug, Clone)]
 pub struct ProcessOutput {
-    /// Exit code, or `None` when the process was killed by a signal.
+    /// Exit code of the process (always `Some` for a successful run: a
+    /// process killed by a signal is reported as an error).
     pub status_code: Option<i32>,
     /// Last 50 stdout lines.
     pub stdout_tail: Vec<String>,
@@ -93,12 +102,14 @@ pub enum ProcessError {
     },
     /// The process ran but exited with a non-zero status (or died from a
     /// signal).
-    #[error("{label} exited with code {code:?}\n{tail}")]
+    #[error("{label} exited with code {code:?}{}\n{tail}", signal_note(.signal))]
     Failed {
         /// Same as [`ProcessSpec::source_label`].
         label: String,
         /// Exit code, or `None` when killed by a signal.
         code: Option<i32>,
+        /// Signal that killed the process, if it died from one.
+        signal: Option<i32>,
         /// Last 20 stderr lines (stdout lines when stderr is empty).
         tail: String,
     },
@@ -137,8 +148,12 @@ pub fn bash_with_env(bashrc: &Path, command: &str, cwd: &Path) -> ProcessSpec {
 /// `SIGKILL` after 2 s) when `ctx.cancel` fires (returning
 /// [`ProcessError::Cancelled`]).
 ///
-/// A non-zero exit yields [`ProcessError::Failed`] carrying the last 20
-/// stderr lines (stdout lines when stderr is empty) as `tail`.
+/// The run ends when the *child* exits, not when the pipes close: a
+/// descendant process may keep them open long after the tool is gone.
+///
+/// A non-zero exit — and a child killed by a signal — yields
+/// [`ProcessError::Failed`] carrying the last 20 stderr lines (stdout lines
+/// when stderr is empty) as `tail`.
 pub fn run_streaming(
     spec: &ProcessSpec,
     ctx: &RunContext,
@@ -193,7 +208,6 @@ pub fn run_streaming(
 
     let mut stdout_tail = VecDeque::new();
     let mut stderr_tail = VecDeque::new();
-    let mut status_code: Option<i32> = None;
     let mut cancelled = false;
     let mut kill_deadline: Option<Instant> = None;
 
@@ -221,11 +235,18 @@ pub fn run_streaming(
         });
     };
 
-    loop {
+    // The loop ends when the child exits (not when the pipes close: a
+    // descendant process may hold them open long after the child is gone).
+    let status: ExitStatus = loop {
         match rx.recv_timeout(POLL) {
             Ok((kind, line)) => handle_line(kind, &line),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Both pipes are closed, but the child itself may still be
+                // running: keep polling it (and the cancel flag) instead of
+                // blocking in `wait()`.
+                std::thread::sleep(POLL);
+            }
         }
 
         if !cancelled && ctx.cancel.is_cancelled() {
@@ -235,67 +256,77 @@ pub fn run_streaming(
             kill_deadline = Some(Instant::now() + TERM_GRACE);
         }
         if cancelled {
-            if let Some(code) = try_wait(&mut child) {
-                status_code = code;
-                break;
+            if let Some(exit) = try_wait(&mut child) {
+                break exit;
             }
             if kill_deadline.is_some_and(|d| Instant::now() >= d) {
                 tracing::debug!(pgid, "cancel: SIGTERM grace expired, sending SIGKILL");
                 kill_group(pgid, Signal::SIGKILL);
-                status_code = try_wait(&mut child).flatten();
+                break child.wait().map_err(ProcessError::Io)?;
+            }
+        } else if let Some(exit) = try_wait(&mut child) {
+            // The child has exited: the run is over, even if a descendant
+            // process still holds the pipes open.
+            tracing::debug!(pgid, "child exited; stopping the stream loop");
+            break exit;
+        }
+    };
+
+    // Drain what is still buffered in the pipes (bounded: a descendant
+    // process may hold the write end open long after the child exited).
+    let drain_budget = if cancelled {
+        DRAIN_AFTER_CANCEL
+    } else {
+        DRAIN_AFTER_EXIT
+    };
+    let deadline = Instant::now() + drain_budget;
+    let mut pipes_closed = false;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((kind, line)) => handle_line(kind, &line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                pipes_closed = true;
                 break;
             }
-        }
-    }
-
-    // A cancelled group was just killed; its readers may still hold buffered
-    // lines — drain them (bounded) so the log file and on_line stay complete.
-    if cancelled {
-        let deadline = Instant::now() + DRAIN_AFTER_CANCEL;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok((kind, line)) => handle_line(kind, &line),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    break;
                 }
             }
         }
     }
-    for thread in threads {
-        let _ = thread.join();
-    }
+    // Never block indefinitely on the reader threads: one of them may still
+    // wait for a pipe that a descendant process holds open.
+    join_readers(threads, pipes_closed);
 
     if cancelled {
         return Err(ProcessError::Cancelled(Cancelled));
     }
 
-    // Reap the child (fast: it has exited or the group was killed).
-    let status_code = status_code.or_else(|| child.wait().ok().and_then(|status| status.code()));
-    match status_code {
-        Some(0) | None => {}
-        code => {
-            // stdout tail is used when the tool produced nothing on stderr.
-            let tail_source = if stderr_tail.is_empty() {
-                &stdout_tail
-            } else {
-                &stderr_tail
-            };
-            let start = tail_source.len().saturating_sub(FAILED_TAIL_LINES);
-            let tail = tail_source
-                .iter()
-                .skip(start)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(ProcessError::Failed {
-                label: spec.source_label.clone(),
-                code,
-                tail,
-            });
-        }
+    // Reap the child (it has exited; the status is already known).
+    let status_code = status.code();
+    // A child killed by a signal has no exit code: it must be reported as a
+    // failure, not as a successful run.
+    if !status.success() {
+        // stdout tail is used when the tool produced nothing on stderr.
+        let tail_source = if stderr_tail.is_empty() {
+            &stdout_tail
+        } else {
+            &stderr_tail
+        };
+        let start = tail_source.len().saturating_sub(FAILED_TAIL_LINES);
+        let tail = tail_source
+            .iter()
+            .skip(start)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(ProcessError::Failed {
+            label: spec.source_label.clone(),
+            code: status_code,
+            signal: status.signal(),
+            tail,
+        });
     }
 
     Ok(ProcessOutput {
@@ -342,9 +373,54 @@ fn reader_loop(rdr: impl Read, kind: StreamKind, tx: mpsc::Sender<(StreamKind, S
     }
 }
 
-/// Non-blocking reaping: maps the child's status to its exit code.
-fn try_wait(child: &mut Child) -> Option<Option<i32>> {
-    child.try_wait().ok().flatten().map(|status| status.code())
+/// Non-blocking reaping: returns the child's exit status once it has
+/// exited, `None` while it is still running.
+fn try_wait(child: &mut Child) -> Option<ExitStatus> {
+    child.try_wait().ok().flatten()
+}
+
+/// Waits for the reader threads to finish, detaching them when they are
+/// still blocked on a pipe after [`JOIN_GRACE`].
+///
+/// A descendant process may keep the pipe open long after the child exited;
+/// joining such a thread unconditionally would stall the run forever.
+/// `pipes_closed` says whether the pipes were closed (EOF seen on both of
+/// them): if they are not, the readers are blocked on a pipe somebody else
+/// holds open and are detached right away.
+fn join_readers(threads: [std::thread::JoinHandle<()>; 2], pipes_closed: bool) {
+    let deadline = Instant::now() + JOIN_GRACE;
+    for thread in threads {
+        while !thread.is_finished() {
+            if !pipes_closed {
+                tracing::debug!(
+                    "reader thread is blocked on a pipe that is still open; detaching it"
+                );
+                return;
+            }
+            if Instant::now() >= deadline {
+                tracing::debug!("reader thread is still blocked on a pipe; detaching it");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = thread.join();
+    }
+}
+
+/// Formats the signal part of a [`ProcessError::Failed`] message.
+fn signal_note(signal: &Option<i32>) -> String {
+    match signal {
+        Some(signal) => format!(" (killed by signal {})", signal_name(*signal)),
+        None => String::new(),
+    }
+}
+
+/// Name of a signal number, e.g. `11` → `SIGSEGV`.
+fn signal_name(signal: i32) -> String {
+    match Signal::try_from(signal) {
+        Ok(signal) => signal.as_str().to_owned(),
+        Err(_) => format!("signal {signal}"),
+    }
 }
 
 /// Sends `sig` to a process group, ignoring "already gone" (`ESRCH`) errors.

@@ -14,6 +14,7 @@ use fema_core::ids::{ElemIdx, EntityTag, NodeIdx, Vec3};
 use fema_core::math::{cross, dot, sub};
 use fema_core::mesh::{Mesh, TriParent};
 use fema_core::topology::{TET10_FACES, TRI6_SUBTRIS};
+use tracing::warn;
 
 /// A linear-triangle skin surface over a Tet10 mesh (contracts §12.6).
 #[derive(Debug, Clone)]
@@ -47,13 +48,46 @@ impl SkinMesh {
 /// Each Tri6 contributes `TRI6_SUBTRIS` = 4 linear triangles, oriented so that
 /// the normal points away from the parent tet's centroid (zero-area
 /// degenerate triangles keep the parent's orientation).
+///
+/// # Malformed meshes
+///
+/// The function has no error channel and never panics: a mesh that does not
+/// satisfy [`Mesh::validate`] is processed on a best-effort basis and the
+/// affected parts are skipped, so the returned skin can describe only a subset
+/// of the true boundary (or be empty):
+///
+/// * triangles without a CAD face tag (a `Mesh::tri_face` shorter than
+///   `Mesh::tris`) are skipped,
+/// * triangles whose node indices fall outside `Mesh::nodes` are skipped,
+/// * tetrahedra whose corner node indices fall outside `Mesh::nodes` cannot
+///   be oriented and the triangles they own are skipped.
+///
+/// Every skipped part is reported through [`tracing::warn!`]. Callers that
+/// need a complete skin should validate the mesh first and treat a failed
+/// validation as an error.
 pub fn extract_skin(mesh: &Mesh) -> SkinMesh {
-    // Corner triple -> (number of owning tets, first owner). Counting over tet
-    // faces directly identifies external boundary faces without requiring
-    // `Mesh::tri_parent` to be filled.
-    let mut faces: HashMap<[NodeIdx; 3], (u32, TriParent)> =
+    let n_nodes = mesh.nodes.len();
+
+    // `Mesh::tri_face` is parallel to `Mesh::tris`; without a face tag a
+    // triangle cannot be reported on the skin.
+    let n_tagged = mesh.tris.len().min(mesh.tri_face.len());
+    if n_tagged < mesh.tris.len() {
+        warn!(
+            triangles = mesh.tris.len(),
+            tags = mesh.tri_face.len(),
+            "mesh tri_face is shorter than tris; untagged triangles are skipped"
+        );
+    }
+
+    // Corner triple -> (number of owning tets, first usable owner). Counting
+    // over tet faces directly identifies external boundary faces without
+    // requiring `Mesh::tri_parent` to be filled. A tet whose corner nodes are
+    // out of range still takes part in the count (so that a shared face is
+    // not mistaken for a boundary face) but cannot own an oriented triangle.
+    let mut faces: HashMap<[NodeIdx; 3], (u32, Option<TriParent>)> =
         HashMap::with_capacity(mesh.tets.len() * 4);
     for (tet_index, tet) in mesh.tets.iter().enumerate() {
+        let usable = tet[..4].iter().all(|&node| (node as usize) < n_nodes);
         for (local_face, face) in TET10_FACES.iter().enumerate() {
             let key = sorted_corners([tet[face[0]], tet[face[1]], tet[face[2]]]);
             let owner = TriParent {
@@ -62,10 +96,14 @@ pub fn extract_skin(mesh: &Mesh) -> SkinMesh {
             };
             match faces.entry(key) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert((1, owner));
+                    entry.insert((1, usable.then_some(owner)));
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().0 += 1;
+                    let slot = entry.get_mut();
+                    slot.0 += 1;
+                    if slot.1.is_none() && usable {
+                        slot.1 = Some(owner);
+                    }
                 }
             }
         }
@@ -78,9 +116,17 @@ pub fn extract_skin(mesh: &Mesh) -> SkinMesh {
         tri_face: Vec::new(),
         tri_parent_tet: Vec::new(),
     };
-    let mut vertex_of_node: HashMap<NodeIdx, u32> = HashMap::with_capacity(mesh.tris.len() * 6);
+    let mut vertex_of_node: HashMap<NodeIdx, u32> = HashMap::with_capacity(n_tagged * 6);
 
-    for (tri_index, tri) in mesh.tris.iter().enumerate() {
+    for (tri_index, tri) in mesh.tris.iter().take(n_tagged).enumerate() {
+        if tri.iter().any(|&node| (node as usize) >= n_nodes) {
+            warn!(
+                triangle = tri_index,
+                nodes = n_nodes,
+                "boundary triangle refers to a node outside the mesh; skipping it"
+            );
+            continue;
+        }
         let key = sorted_corners([tri[0], tri[1], tri[2]]);
         let Some((count, parent)) = faces.get(&key).copied() else {
             continue;
@@ -88,6 +134,13 @@ pub fn extract_skin(mesh: &Mesh) -> SkinMesh {
         if count != 1 {
             continue; // interface face (shared) or orphan triangle
         }
+        let Some(parent) = parent else {
+            warn!(
+                triangle = tri_index,
+                "parent tetrahedron of the boundary triangle is unusable; skipping it"
+            );
+            continue;
+        };
         let tet = &mesh.tets[parent.tet as usize];
         let tet_centroid = std::array::from_fn(|axis| {
             (0..4)
@@ -321,6 +374,70 @@ mod tests {
         assert!(skin.triangles.is_empty());
         assert!(skin.tri_face.is_empty());
         assert!(skin.tri_parent_tet.is_empty());
+    }
+
+    #[test]
+    fn short_tri_face_does_not_panic() {
+        // `Mesh::tri_face` shorter than `Mesh::tris`: the untagged triangles
+        // are skipped instead of panicking on an out-of-range tag index.
+        let mut mesh = unit_box([1, 1, 1]);
+        let n_tris = mesh.tris.len();
+        assert!(n_tris > 1);
+        mesh.tri_face.truncate(1);
+
+        let skin = extract_skin(&mesh);
+        // Only the first (tagged) triangle contributes; it is on the skin.
+        assert_eq!(skin.triangles.len(), 4);
+        assert_eq!(skin.tri_face.len(), skin.triangles.len());
+        assert_eq!(skin.tri_parent_tet.len(), skin.triangles.len());
+        assert!(
+            skin.triangles
+                .iter()
+                .all(|t| t.iter().all(|&v| (v as usize) < skin.positions.len()))
+        );
+    }
+
+    #[test]
+    fn out_of_range_tri_node_does_not_panic() {
+        // A triangle referring to a node outside `Mesh::nodes` is skipped
+        // instead of panicking on the node lookup.
+        let mut mesh = unit_box([1, 1, 1]);
+        let n_tris = mesh.tris.len();
+        let out_of_range = mesh.nodes.len() as u32 + 10;
+        // Slot 3 is a mid-side node; the corner triple still matches a tet
+        // face, so the invalid node is only caught by the bounds check.
+        mesh.tris[0][3] = out_of_range;
+
+        let skin = extract_skin(&mesh);
+        // The offending triangle is dropped, the rest of the skin survives.
+        assert_eq!(skin.triangles.len(), 4 * (n_tris - 1));
+        assert_eq!(skin.tri_face.len(), skin.triangles.len());
+        assert!(
+            skin.node_of_vertex
+                .iter()
+                .all(|&n| (n as usize) < mesh.nodes.len())
+        );
+    }
+
+    #[test]
+    fn out_of_range_tet_node_does_not_panic() {
+        // A tetrahedron whose corner node is out of range cannot be oriented;
+        // the triangles it owns are skipped instead of panicking.
+        let mut mesh = unit_box([1, 1, 1]);
+        let out_of_range = mesh.nodes.len() as u32 + 10;
+        mesh.tets[0][3] = out_of_range;
+
+        let skin = extract_skin(&mesh);
+        assert_eq!(skin.tri_face.len(), skin.triangles.len());
+        // The triangles owned by the broken tet are dropped, the rest of the
+        // boundary is still extracted.
+        assert!(!skin.triangles.is_empty());
+        assert!(skin.triangles.len() < 4 * mesh.tris.len());
+        assert!(
+            skin.triangles
+                .iter()
+                .all(|t| t.iter().all(|&v| (v as usize) < skin.positions.len()))
+        );
     }
 
     /// Area of a Tri6 as the sum of its four linear sub-triangles.

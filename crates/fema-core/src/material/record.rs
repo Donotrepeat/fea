@@ -4,8 +4,19 @@
 //! TOML table, used for library files, the user file and inline definitions
 //! inside a case file. Validation happens in
 //! [`Material::from_record`](super::Material::from_record).
+//!
+//! Unknown keys are rejected: a misspelled `group = [...]` (instead of
+//! `groups = [...]`) would otherwise be dropped silently and the material
+//! would be applied to *every* volume group (an empty `groups` list means
+//! "all"). `#[serde(deny_unknown_fields)]` cannot be used here because the
+//! record is flattened into other tables and serde filters the leftover keys
+//! before the inner struct ever sees them, so the deserializers below walk
+//! the raw key/value map themselves.
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Which elastic model a material uses (case file key: `model`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +40,7 @@ pub enum Conductivity {
 
 /// Flat, all-optional serde mirror of one TOML material table (minus
 /// assignment keys).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct MaterialRecord {
     /// Free-form description shown in listings.
     pub description: Option<String>,
@@ -72,7 +83,7 @@ pub struct MaterialRecord {
 }
 
 /// Named record as stored in library files.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NamedMaterialRecord {
     /// Unique material name used for lookup.
     pub name: String,
@@ -83,10 +94,169 @@ pub struct NamedMaterialRecord {
 
 /// Top level of a `materials.toml` file: a list of `[[material]]` tables.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MaterialFile {
     /// All `[[material]]` tables, in document order.
     #[serde(default, rename = "material")]
     pub materials: Vec<NamedMaterialRecord>,
+}
+
+/// Every key a material record accepts, in the order used in diagnostics.
+const RECORD_KEYS: &[&str] = &[
+    "description",
+    "model",
+    "density",
+    "youngs_modulus",
+    "poisson_ratio",
+    "e1",
+    "e2",
+    "e3",
+    "g12",
+    "g23",
+    "g13",
+    "nu12",
+    "nu23",
+    "nu13",
+    "yield_strength",
+    "ultimate_strength",
+    "conductivity",
+    "specific_heat",
+    "emissivity",
+];
+
+impl<'de> Deserialize<'de> for MaterialRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // `deserialize_map` (not `deserialize_struct`) is deliberate: when the
+        // record is flattened into another table, serde hands the leftover
+        // keys to a *filtered* accessor that only yields the keys the inner
+        // struct declared. Going through `deserialize_map` yields every
+        // leftover key, which is what lets unknown keys be rejected.
+        deserializer.deserialize_map(MaterialRecordVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for NamedMaterialRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(NamedMaterialRecordVisitor)
+    }
+}
+
+/// Reads one material-record field from `map` into `record`.
+///
+/// Returns `false` when `key` is not a material-record key; in that case the
+/// value is left unread and the caller decides what to do with it.
+pub(crate) fn read_record_field<'de, A: MapAccess<'de>>(
+    map: &mut A,
+    key: &str,
+    record: &mut MaterialRecord,
+) -> Result<bool, A::Error> {
+    match key {
+        "description" => record.description = Some(map.next_value()?),
+        "model" => record.model = Some(map.next_value()?),
+        "density" => record.density = Some(map.next_value()?),
+        "youngs_modulus" => record.youngs_modulus = Some(map.next_value()?),
+        "poisson_ratio" => record.poisson_ratio = Some(map.next_value()?),
+        "e1" => record.e1 = Some(map.next_value()?),
+        "e2" => record.e2 = Some(map.next_value()?),
+        "e3" => record.e3 = Some(map.next_value()?),
+        "g12" => record.g12 = Some(map.next_value()?),
+        "g23" => record.g23 = Some(map.next_value()?),
+        "g13" => record.g13 = Some(map.next_value()?),
+        "nu12" => record.nu12 = Some(map.next_value()?),
+        "nu23" => record.nu23 = Some(map.next_value()?),
+        "nu13" => record.nu13 = Some(map.next_value()?),
+        "yield_strength" => record.yield_strength = Some(map.next_value()?),
+        "ultimate_strength" => record.ultimate_strength = Some(map.next_value()?),
+        "conductivity" => record.conductivity = Some(map.next_value()?),
+        "specific_heat" => record.specific_heat = Some(map.next_value()?),
+        "emissivity" => record.emissivity = Some(map.next_value()?),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Builds the diagnostic message for an unknown key in a material table.
+///
+/// `material` is the name of the material the table belongs to, when known;
+/// `extra_keys` are the keys of the enclosing table (e.g. `groups`).
+pub(crate) fn unknown_key_message(
+    key: &str,
+    material: Option<&str>,
+    extra_keys: &[&str],
+) -> String {
+    let mut known: Vec<&str> = extra_keys.to_vec();
+    known.extend_from_slice(RECORD_KEYS);
+    let known = known.join(", ");
+    match material {
+        Some(name) => format!("unknown key '{key}' in material '{name}' (known keys: {known})"),
+        None => format!("unknown key '{key}' in material record (known keys: {known})"),
+    }
+}
+
+/// Visitor for a bare [`MaterialRecord`] table.
+struct MaterialRecordVisitor;
+
+impl<'de> Visitor<'de> for MaterialRecordVisitor {
+    type Value = MaterialRecord;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a material record")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut record = MaterialRecord::default();
+        let mut unknown: Option<String> = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if !read_record_field(&mut map, &key, &mut record)? {
+                if unknown.is_none() {
+                    unknown = Some(key);
+                }
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        if let Some(key) = unknown {
+            return Err(A::Error::custom(unknown_key_message(&key, None, &[])));
+        }
+        Ok(record)
+    }
+}
+
+/// Visitor for a `[[material]]` table of a library file (name + record).
+struct NamedMaterialRecordVisitor;
+
+impl<'de> Visitor<'de> for NamedMaterialRecordVisitor {
+    type Value = NamedMaterialRecord;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a named material record")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut name: Option<String> = None;
+        let mut record = MaterialRecord::default();
+        let mut unknown: Option<String> = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "name" {
+                name = Some(map.next_value()?);
+                continue;
+            }
+            if !read_record_field(&mut map, &key, &mut record)? {
+                if unknown.is_none() {
+                    unknown = Some(key);
+                }
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        if let Some(key) = unknown {
+            return Err(A::Error::custom(unknown_key_message(
+                &key,
+                name.as_deref(),
+                &[],
+            )));
+        }
+        let name = name.ok_or_else(|| A::Error::missing_field("name"))?;
+        Ok(NamedMaterialRecord { name, record })
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +352,35 @@ mod tests {
     fn missing_name_is_a_parse_error() {
         // [[material]] without a `name` key is rejected at the serde level.
         assert!(toml::from_str::<MaterialFile>("[[material]]\nmodel = \"isotropic\"").is_err());
+    }
+
+    #[test]
+    fn unknown_key_in_a_material_is_rejected() {
+        // A misspelled key must not be silently dropped: it would leave the
+        // material with default (empty) properties.
+        let err = toml::from_str::<MaterialFile>(
+            "[[material]]\nname = \"Al\"\nmodel = \"isotropic\"\nyoungs_modulus = 1.0\n\
+             yongs_modulus = 2.0\n",
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("yongs_modulus"),
+            "error must name the offending key: {message}"
+        );
+        assert!(
+            message.contains("Al"),
+            "error must name the material: {message}"
+        );
+    }
+
+    #[test]
+    fn unknown_top_level_key_in_a_material_file_is_rejected() {
+        let err = toml::from_str::<MaterialFile>("[materials]\nname = \"Al\"\n").unwrap_err();
+        assert!(
+            err.to_string().contains("materials"),
+            "error must name the offending table: {err}"
+        );
     }
 
     #[test]

@@ -9,7 +9,9 @@
 //! - Per field-component equation lines like
 //!   `smoothSolver:  Solving for Ux, Initial residual = 1.234e-05, Final
 //!   residual = 5.6e-07, No Iterations 3`.
-//! - `--> FOAM FATAL …` blocks are captured as [`SolverLog::fatal`].
+//! - `--> FOAM FATAL …` blocks are captured as [`SolverLog::fatal`]. Only the
+//!   FIRST fatal block is retained: it is the root cause, and a later block
+//!   (if the solver manages to report one) must not overwrite it.
 //!
 //! The parser is infallible: garbage lines are ignored without error, so a
 //! bad log yields an empty history (and possibly a `fatal` message).
@@ -47,13 +49,25 @@ struct Inner {
     history: Vec<(u64, Vec<(String, f64)>)>,
     current: Vec<(String, f64)>,
     fatal: Option<String>,
+    /// Set once a *second* fatal block was seen: the first block is kept and
+    /// nothing more is collected, so a later failure cannot overwrite the
+    /// original one.
+    fatal_closed: bool,
 }
 
 impl Inner {
     fn feed(&mut self, line: &str, on_residual: &mut ResidualCallback<'_>) {
         if line.contains(FATAL_MARKER) {
-            // From the marker on, the solver is dead: collect the log tail.
-            self.fatal = Some(line.trim_end().to_owned());
+            if self.fatal.is_none() {
+                // From the marker on, the solver is dead: collect the log tail.
+                self.fatal = Some(line.trim_end().to_owned());
+            } else {
+                // A later fatal block never replaces the first one.
+                self.fatal_closed = true;
+            }
+            return;
+        }
+        if self.fatal_closed {
             return;
         }
         if let Some(fatal) = self.fatal.as_mut() {
@@ -104,8 +118,13 @@ pub struct SolverLog {
     /// correctors solve fields repeatedly per step; only the first initial
     /// residual of each field per step is recorded.
     pub residual_history: Vec<(u64, Vec<(String, f64)>)>,
-    /// Text of the first `FOAM FATAL` error block through the end of the log
-    /// (the log tail), if the solver reported a fatal error.
+    /// Text of the first `FOAM FATAL` error block, if the solver reported a
+    /// fatal error.
+    ///
+    /// The text starts with the first fatal block and continues with the log
+    /// lines that follow it (the log tail) up to — but excluding — any later
+    /// `FOAM FATAL` block: the first block is the root cause and is never
+    /// overwritten by a later one.
     pub fatal: Option<String>,
 }
 
@@ -249,6 +268,42 @@ mod tests {
         assert!(fatal.starts_with("--> FOAM FATAL IO ERROR"), "{fatal}");
         assert!(fatal.contains("Cannot find \"solver\" entry"));
         assert!(fatal.contains("FOAM exiting"), "tail of the log is kept");
+    }
+
+    /// A later `FOAM FATAL` block must not overwrite the original failure.
+    #[test]
+    fn first_fatal_block_is_retained_when_a_second_one_appears() {
+        let text = "\
+Time = 1
+
+smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 1.00e-02, No Iterations 5
+
+--> FOAM FATAL IO ERROR (file: /tmp/case/system/fvSolution)
+Cannot find \"solver\" entry in \"solvers\" sub-dictionary
+
+FOAM exiting
+
+--> FOAM FATAL ERROR:
+second, later failure
+";
+        let log = parse_solver_log(text);
+        let fatal = log.fatal.expect("fatal block captured");
+        assert!(
+            fatal.starts_with("--> FOAM FATAL IO ERROR"),
+            "the first block must be kept: {fatal}"
+        );
+        assert!(
+            fatal.contains("Cannot find \"solver\" entry"),
+            "the first block's message must be kept: {fatal}"
+        );
+        assert!(
+            fatal.contains("FOAM exiting"),
+            "the first block's tail must be kept: {fatal}"
+        );
+        assert!(
+            !fatal.contains("second, later failure"),
+            "a later fatal block must not replace the first one: {fatal}"
+        );
     }
 
     #[test]

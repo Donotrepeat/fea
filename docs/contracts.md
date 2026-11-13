@@ -1341,6 +1341,13 @@ pub struct CfdPlan {                      // everything derived from the case be
     pub cells: [u32; 3],
     pub patches: Vec<PatchPlan>,          // final patch list
     pub fluid: FluidProperties,           // resolved (air/water/custom)
+                                          // NOTE: this is `fema_cfd::FluidProperties` (the
+                                          // resolved struct built by M5-07: name, rho, nu, mu,
+                                          // cp, gamma, r_specific, pr). It is a DIFFERENT type
+                                          // from `fema_core::case::cfd::FluidProperties` (the
+                                          // `[cfd.fluid]` case-file override, §5). The
+                                          // case-file override type is consumed by
+                                          // `resolve_fluid(&Case)`, which produces the §13 type.
     pub location_in_mesh: Vec3,
     pub reference: ResolvedReference,     // area, length, velocity, center, lift/drag dirs, rho, p_ref
     pub processes: u32,

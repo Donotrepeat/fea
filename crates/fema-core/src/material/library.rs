@@ -128,7 +128,8 @@ impl MaterialLibrary {
     /// same name with a warning. Private seam so the merge rules are
     /// testable without rewriting `XDG_CONFIG_HOME`.
     fn load_user_overlay(&mut self, path: &Path) -> Result<(), MaterialError> {
-        let text = std::fs::read_to_string(path)?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|source| with_file_context(MaterialError::Io(source), path))?;
         let user = Self::from_toml_str(&text, MaterialSource::User)
             .map_err(|err| with_file_context(err, path))?;
 
@@ -222,13 +223,14 @@ impl MaterialLibrary {
     }
 }
 
-/// Rewrites a library error message to state which material file it came from.
+/// Attaches the path of the material file an error came from.
+///
+/// Every error raised while loading a material file (parse, validation and
+/// I/O) is wrapped, so the user always learns *which* file is broken.
 fn with_file_context(err: MaterialError, path: &Path) -> MaterialError {
-    match err {
-        MaterialError::Parse(message) => {
-            MaterialError::Parse(format!("{}: {message}", path.display()))
-        }
-        other => other,
+    MaterialError::InFile {
+        path: path.to_path_buf(),
+        source: Box::new(err),
     }
 }
 
@@ -558,18 +560,69 @@ mod tests {
 
         let mut library = MaterialLibrary::empty();
         let err = library.load_user_overlay(&path).unwrap_err();
-        let MaterialError::Parse(message) = err else {
-            panic!("expected a parse error, got {err:?}");
-        };
+        let message = err.to_string();
         assert!(
-            message.contains(
-                dir.path()
-                    .join("materials.toml")
-                    .display()
-                    .to_string()
-                    .as_str()
-            ),
+            message.contains(path.display().to_string().as_str()),
             "message should contain the file path: {message}"
+        );
+        // The parse error itself is kept, only the file context is added.
+        assert!(
+            matches!(&err, MaterialError::InFile { source, .. } if matches!(source.as_ref(), MaterialError::Parse(_))),
+            "expected a wrapped parse error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_user_property_errors_with_the_file_path() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("materials.toml");
+        std::fs::write(
+            &path,
+            r#"
+            [[material]]
+            name = "Bad"
+            model = "isotropic"
+            youngs_modulus = -1.0
+            poisson_ratio = 0.3
+            "#,
+        )
+        .unwrap();
+
+        let mut library = MaterialLibrary::empty();
+        let err = library.load_user_overlay(&path).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(path.display().to_string().as_str()),
+            "message should contain the file path: {message}"
+        );
+        assert!(
+            message.contains("youngs_modulus"),
+            "message should name the offending property: {message}"
+        );
+        // The validation error itself is kept, only the file context is added.
+        assert!(
+            matches!(&err, MaterialError::InFile { source, .. } if matches!(source.as_ref(), MaterialError::Invalid { .. })),
+            "expected a wrapped validation error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn unreadable_user_file_errors_with_the_file_path() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("materials.toml");
+        // A directory cannot be read as a file: the I/O error must name it.
+        std::fs::create_dir(&path).unwrap();
+
+        let mut library = MaterialLibrary::empty();
+        let err = library.load_user_overlay(&path).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(path.display().to_string().as_str()),
+            "message should contain the file path: {message}"
+        );
+        assert!(
+            matches!(&err, MaterialError::InFile { source, .. } if matches!(source.as_ref(), MaterialError::Io(_))),
+            "expected a wrapped I/O error, got {err:?}"
         );
     }
 
