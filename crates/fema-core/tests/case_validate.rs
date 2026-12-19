@@ -8,8 +8,8 @@
 use std::path::Path;
 
 use fema_core::case::{
-    AnalysisKind, BcSpec, Case, FluidProperties, LoadSpec, MeshTags, Severity, TimeScheme,
-    TimeSpec, ValidationContext, ValidationReport,
+    AnalysisKind, BcSpec, Case, FluidProperties, LoadSpec, MeshTags, ModalSpec, Severity,
+    TimeScheme, TimeSpec, ValidationContext, ValidationReport,
 };
 use fema_core::groups::GroupDef;
 use fema_core::material::{ElasticModel, MaterialLibrary, MaterialRecord, MaterialSource};
@@ -33,6 +33,7 @@ fn structural() -> Case {
 fn thermal() -> Case {
     let mut case = load("thermal.toml");
     case.groups.insert("fins".to_owned(), face_group(&[2]));
+    case.groups.insert("fins_rad".to_owned(), face_group(&[3]));
     case.groups
         .insert("chip_contact".to_owned(), face_group(&[8]));
     case.groups.insert("body".to_owned(), volume_group(&[1]));
@@ -511,6 +512,56 @@ fn modal_ignores_loads_with_a_warning_per_load() {
     assert!(validate(&case).diagnostics.is_empty());
 }
 
+/// M2-18: `[modal]` options are validated early — zero modes and a
+/// non-positive shift are errors at their case-file paths.
+#[test]
+fn modal_options_reject_zero_modes_and_nonpositive_shift() {
+    let modal_base = || {
+        let mut case = structural();
+        case.case.analysis = AnalysisKind::StructuralModal;
+        case.loads.clear();
+        case.modal = Some(ModalSpec {
+            modes: 6,
+            shift_hz: None,
+            tolerance: 1.0e-8,
+            free_free: false,
+        });
+        case
+    };
+
+    let mut case = modal_base();
+    assert!(validate(&case).diagnostics.is_empty());
+
+    case.modal.as_mut().expect("modal table").modes = 0;
+    let report = validate(&case);
+    assert_eq!(paths(&report), vec!["modal.modes".to_owned()]);
+    assert_eq!(report.diagnostics[0].severity, Severity::Error);
+    assert_eq!(report.diagnostics[0].message, "modes = 0 must be >= 1");
+    assert!(report.has_errors());
+
+    for shift_hz in [0.0, -5.0] {
+        let mut case = modal_base();
+        case.modal.as_mut().expect("modal table").shift_hz = Some(shift_hz);
+        let report = validate(&case);
+        assert_eq!(paths(&report), vec!["modal.shift_hz".to_owned()]);
+        assert_eq!(report.diagnostics[0].severity, Severity::Error);
+        assert!(
+            report.diagnostics[0].message.contains("must be > 0"),
+            "unexpected message: {}",
+            report.diagnostics[0].message
+        );
+    }
+
+    // Positive shift_hz and a nonzero mode count validate cleanly.
+    let mut case = modal_base();
+    {
+        let modal = case.modal.as_mut().expect("modal table");
+        modal.modes = 12;
+        modal.shift_hz = Some(10.0);
+    }
+    assert!(validate(&case).diagnostics.is_empty());
+}
+
 #[test]
 fn pinned_dofs_must_be_non_empty_and_unique() {
     let mut case = structural();
@@ -646,12 +697,55 @@ fn convection_h_must_be_positive() {
 fn radiation_emissivity_must_lie_in_unit_interval() {
     let mut case = thermal();
     case.bcs[1] = BcSpec::Radiation {
-        group: "fins".to_owned(),
+        group: "fins_rad".to_owned(),
         emissivity: Some(1.5),
         ambient: 293.15,
     };
     let report = validate(&case);
     assert_eq!(paths(&report), vec!["bc[1].emissivity".to_owned()]);
+}
+
+#[test]
+fn overlapping_thermal_face_bcs_are_rejected() {
+    // Same face group referenced by two thermal BCs (different types).
+    let mut case = thermal();
+    case.groups.insert("fins_rad".to_owned(), face_group(&[2]));
+    let report = validate(&case);
+    assert_eq!(paths(&report), vec!["bc[1].group".to_owned()]);
+    assert_eq!(report.diagnostics[0].severity, Severity::Error);
+    let message = &report.diagnostics[0].message;
+    assert!(
+        message.contains("overlaps")
+            && message.contains("bc[0].group")
+            && message.contains("temperature, heat_flux, convection or radiation"),
+        "unexpected overlap diagnostic: {message}"
+    );
+
+    // Distinct group names whose face tag sets overlap are detected too.
+    let mut case = thermal();
+    case.groups.insert("fins_b".to_owned(), face_group(&[2, 4]));
+    case.bcs[1] = BcSpec::Radiation {
+        group: "fins_b".to_owned(),
+        emissivity: Some(0.85),
+        ambient: 293.15,
+    };
+    let report = validate(&case);
+    assert_eq!(paths(&report), vec!["bc[1].group".to_owned()]);
+    assert!(
+        report.diagnostics[0].message.contains("face tag(s) 2"),
+        "{report}"
+    );
+
+    // A fixed temperature and a convection BC on the same face are a user
+    // error as well (M3-09 note).
+    let mut case = thermal();
+    case.bcs.push(BcSpec::Temperature {
+        group: "fins".to_owned(),
+        value: 300.0,
+    });
+    let report = validate(&case);
+    assert_eq!(paths(&report), vec!["bc[2].group".to_owned()]);
+    assert!(report.diagnostics[0].message.contains("bc[0].group"));
 }
 
 #[test]
@@ -686,7 +780,7 @@ fn thermal_steady_needs_a_temperature_determining_bc() {
          radiation boundary condition"
     );
 
-    // Adding a Dirichlet BC determines the field.
+    // Adding a Dirichlet BC on a different face determines the field.
     let case = Case::from_toml_str(
         r#"
         [case]
@@ -699,6 +793,7 @@ fn thermal_steady_needs_a_temperature_determining_bc() {
         [groups]
         body = { volumes = [1] }
         surf = { faces = [3] }
+        hot = { faces = [4] }
         [[material]]
         name = "Al6061-T6"
         groups = ["body"]
@@ -708,7 +803,7 @@ fn thermal_steady_needs_a_temperature_determining_bc() {
         flux = 100.0
         [[bc]]
         type = "temperature"
-        group = "surf"
+        group = "hot"
         value = 300.0
         "#,
     )

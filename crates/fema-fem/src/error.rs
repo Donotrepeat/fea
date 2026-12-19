@@ -19,6 +19,10 @@ pub enum FemError {
     /// Sparsity-pattern construction failed.
     #[error("sparsity pattern error: {0}")]
     Pattern(String),
+    /// A physical parameter passed to an element routine is invalid (e.g. a
+    /// non-positive or non-finite density in `element_mass`).
+    #[error("invalid element input: {0}")]
+    InvalidInput(String),
     /// The operation was cancelled.
     #[error(transparent)]
     Cancelled(#[from] fema_core::Cancelled),

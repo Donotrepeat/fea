@@ -515,6 +515,7 @@ pub struct ModalSpec {
     #[serde(default = "default_modes")] pub modes: usize,            // default 6
     #[serde(default)] pub shift_hz: Option<f64>,                     // default: auto (see §9.5)
     #[serde(default = "default_eig_tol")] pub tolerance: f64,        // default 1e-8
+    #[serde(default, skip_serializing_if = "is_false")] pub free_free: bool, // additive (M2-03): no supports
 }
 
 // derive: Debug, Clone, PartialEq, Serialize, Deserialize ; #[serde(deny_unknown_fields)]
@@ -995,7 +996,11 @@ pub fn shift_invert_lanczos(k: &SpMat, m: &SpMat, opts: &EigenOptions, cancel: &
 ```
 Default shift: `σ = −(2π · 1 Hz)²` unless `[modal] shift_hz` given (σ = (2π·shift_hz)²
 — user then gets modes nearest above that frequency). If Cholesky fails with the
-default shift, retry once with σ×100, then fall back to LU.
+default shift, retry once with σ×100, then fall back to LU. (Wave-9 amendment, M2-03:
+`solve_modal` additionally retries on `EigenError::NotConverged` with σ scaled ×100 per
+attempt, up to 6 retries, for negative shifts whose shifted matrix is SPD but
+ill-conditioned at the tiny default shift; `eigen.rs` counts numerically rigid modes
+converged with the residual roundoff floor `1024·ε·‖K‖_F·‖φ‖`.)
 
 ---
 
@@ -1014,6 +1019,11 @@ impl ElasticityTable { pub fn new(m: &ElementMaterials) -> Result<Self, Structur
 pub fn b_matrix(dndx: &[[f64; 3]; 10]) -> SMatrix<f64, 6, 30>;   // dof order: node-major (n0x,n0y,n0z,n1x,...)
 pub fn element_stiffness(coords: &[Vec3; 10], d: &SMatrix<f64,6,6>) -> Result<SMatrix<f64,30,30>, FemError>;  // tet4 rule
 pub fn element_mass(coords: &[Vec3; 10], rho: f64) -> Result<SMatrix<f64,30,30>, FemError>;                // tet14 rule
+
+// Additive (wave 8, M2-08): RBE3 distributing traction; J and m must be about c.
+// The caller (loads.rs) passes the patch centroid as c — see fema-structural::rbe3 docs
+// and README decision D9 for the equilibrium-exact formulation.
+pub fn rbe3_traction(face_area: f64, inertia: [[f64;3];3], f: Vec3, m: Vec3, x: Vec3, c: Vec3) -> Vec3;
 
 pub struct StructuralModel {             // built once, reused by static & modal
     pub dofmap: DofMap,
@@ -1066,6 +1076,12 @@ pub struct ModalSolution {
 // derive: Debug, Clone, Serialize, Deserialize
 pub struct ModeParticipation { pub factor: Vec3, pub effective_mass: Vec3, pub fraction: Vec3, pub cumulative: Vec3 }
 pub fn solve_modal(input: &FemInput, ctx: &RunContext) -> Result<ModalSolution, StructuralError>;
+// additive wave 12 (M2-18/W12-2): single-model solve returning real SolveStats
+pub fn solve_modal_with_stats(input: &FemInput, ctx: &RunContext) -> Result<(ModalSolution, SolveStats), StructuralError>;
+// solve_modal delegates to it; Assemble covers model build + density check + K/M assembly (assemble_s),
+// Solve covers shift-invert Lanczos incl. internal eigen factorization/retries (solve_s; factor_s = 0.0),
+// then mode expansion/frequencies/rigidity/participation run in a reported Solve stage with
+// "participation" progress and ctx.check() cancellation.
 ```
 
 ---
@@ -1152,6 +1168,7 @@ pub struct ResultSet { pub analysis: AnalysisKind, pub mesh: ResultMesh, pub ste
 | EQUIVALENT_STRAIN | `equivalent_strain` | Node | 1 | √(2/3 εᵈᵉᵛ:εᵈᵉᵛ) |
 | SAFETY_FACTOR | `safety_factor` | Node | 1 | yield / von Mises, capped at 1e6 |
 | MODE_SHAPE | `mode_shape` | Node | 3 | per mode step |
+| MODE_SHAPE_MAG | `mode_shape_mag` | Node | 1 | per mode step; display-normalized (max nodal magnitude = 1) — additive wave 11 (M2-05) |
 | TEMPERATURE | `temperature` | Node | 1 | K |
 | HEAT_FLUX | `heat_flux` | Node | 3 | W/m² |
 | MATERIAL_ID | `material_id` | Element | 1 | |
@@ -1183,12 +1200,14 @@ pub struct StaticSummary {
     pub mesh: MeshStats,
     pub solve: SolveStats,
 }
-pub struct ModalSummary { pub modes: Vec<ModeInfo>, pub total_mass: f64, pub mesh: MeshStats, pub solve: SolveStats }
+pub struct ModalSummary { pub modes: Vec<ModeInfo>, pub total_mass: f64, pub mesh: MeshStats, pub solve: SolveStats } // solve from solve_modal_with_stats (eigen factorization folded into solve_s, factor_s = 0.0; wave-12 note)
 pub struct ModeInfo { pub index: usize, pub frequency_hz: f64, pub rigid: bool, pub participation: ModeParticipation }
 pub struct ThermalSummary {
     pub transient: bool,
     pub max_temperature: Extremum, pub min_temperature: Extremum,
     pub heat_flows: Vec<GroupHeatFlow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_balance_w: Option<f64>,          // additive wave 14 (M3-12/W14-13): sum of heat_flows[*].watts [W], positive = leaving; near zero at steady balance; older JSON -> None
     pub probes: Vec<ProbeHistory>,
     pub newton_iterations: Option<u32>,
     pub mesh: MeshStats, pub solve: SolveStats,
@@ -1226,7 +1245,7 @@ pub struct CheckMeshSummary { pub cells: u64, pub faces: u64, pub points: u64, p
 │   ├── mesh.json              # MeshHeader {kind:"tet10"|"unstructured", counts, files}
 │   └── *.f64 / *.u32 / *.u8   # raw arrays (see below)
 ├── fields/<step-id>/<field-name>.f64
-├── vtk/                       # static.vtu | mode_001.vtu … | thermal.pvd + thermal_000000.vtu … | cfd/ (foamToVTK copy)
+├── vtk/                       # static.vtu | mode_001.vtu … + modal.pvd | thermal.pvd + thermal_000000.vtu … | cfd/ (foamToVTK copy)
 ├── logs/                      # fema.log, gmsh.log, openfoam/<tool>.log
 ├── report/                    # report.html, report.pdf, images/*.png
 └── openfoam/                  # generated OpenFOAM case (CFD only)
@@ -1235,6 +1254,10 @@ Raw arrays: little-endian, no header. Tet10 mesh files: `nodes.f64` (3n), `tets.
 `tet_volume.u32`, `tris.u32` (6k), `tri_face.u32`, `tri_parent.u32` (2k: tet, local_face),
 `lines.u32`, `line_curve.u32`, `points.u32`, `point_vertex.u32`. Unstructured:
 `points.f64`, `connectivity.u32`, `offsets.u32`, `cell_types.u8`, plus `patches/<name>/…`.
+
+For multi-step VTU sets the writer also emits a ParaView collection `<prefix>.pvd`
+(`modal.pvd`, `thermal.pvd`) and includes the `.pvd` path in `manifest.vtk_files`
+alongside the `.vtu` files (additive wave-12 clarification, M1-19/M2-18).
 
 ```rust
 // derive: Debug, Clone, Serialize, Deserialize
@@ -1284,14 +1307,15 @@ pub fn extremum_max(values: &[f64], locations: &[Vec3]) -> Extremum; // and extr
 ```rust
 // derive: Debug, Clone
 pub struct SkinMesh {
-    pub node_of_vertex: Vec<NodeIdx>,     // skin vertex -> mesh node
+    pub node_of_vertex: Vec<NodeIdx>,     // skin vertex -> mesh node (Tet10), or skin-local / remapped global volume point id (unstructured)
     pub positions: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,         // linear triangles (Tri6 split by TRI6_SUBTRIS), outward
     pub tri_face: Vec<EntityTag>,         // CAD face of each triangle
     pub tri_parent_tet: Vec<ElemIdx>,
 }
 pub fn extract_skin(mesh: &Mesh) -> SkinMesh;              // from Mesh::tris that have exactly one owning tet side (external boundary)
-pub fn skin_from_unstructured(patches: &[SurfacePatch]) -> SkinMesh; // polygons fan-triangulated; tri_face = patch index+1
+pub fn skin_from_unstructured(patches: &[SurfacePatch]) -> SkinMesh; // polygons fan-triangulated with strict offset/arity checks; malformed cells skipped with warn; tri_face = patch index+1; node_of_vertex is skin-local (concatenated patch points, positions[v] == positions[node_of_vertex[v]])
+pub fn remap_skin_to_internal_points(skin: &mut SkinMesh, internal: &UnstructuredMesh); // rewrites node_of_vertex to global volume point ids for CFD Point-field lookup: exact coordinate-bit match (normalizes -0.0), else spatial-hash-grid nearest within 1e-9×bbox diagonal; unmatched = u32::MAX + warn
 // derive: Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize
 pub enum Colormap { Viridis, Turbo, CoolWarm, Grayscale }
 impl Colormap { pub fn sample(&self, t: f32) -> [u8; 3]; pub fn all() -> &'static [Colormap]; }
@@ -1357,8 +1381,11 @@ pub enum PatchKind { Inlet, Outlet, Wall, Slip, Symmetry, FarField, Background }
 pub struct ResolvedReference { pub area: f64, pub length: f64, pub velocity: f64, pub center: Vec3, pub drag_dir: Vec3, pub lift_dir: Vec3, pub pitch_axis: Vec3, pub rho: f64, pub p_ref: f64 }
 
 pub fn plan_case(case: &LoadedCase, geometry: &GeometryModel) -> Result<CfdPlan, CfdError>;
+pub fn validate_patch_consistency(plan: &CfdPlan) -> Result<(), CfdError>;  // additive M5-17: blockMesh/snappy/0 patch-name & kind agreement helper (called by write_case)
 pub fn write_case(plan: &CfdPlan, case: &Case, geometry: &GeometryModel, dir: &Path) -> Result<(), CfdError>;   // M5-14
 pub fn run_case(plan: &CfdPlan, dir: &Path, ctx: &RunContext) -> Result<CfdRunInfo, CfdError>;                // M5-15
+pub fn run_case_mesh(plan: &CfdPlan, dir: &Path, ctx: &RunContext) -> Result<CheckMeshSummary, CfdError>;       // additive M5-18: blockMesh→surfaceFeatureExtract→snappyHexMesh -overwrite→checkMesh only (CFD StopAfter::Mesh, Stage CfdMesh)
+pub fn run_case_mesh_with(_plan: &CfdPlan, dir: &Path, ctx: &RunContext, runner: &dyn CommandRunner) -> Result<CheckMeshSummary, CfdError>; // additive M5-18: runner-injectable core
 pub fn import_results(plan: &CfdPlan, dir: &Path, info: &CfdRunInfo) -> Result<ResultSet, CfdError>;          // M5-16
 pub struct CfdRunInfo { pub check_mesh: CheckMeshSummary, pub iterations: u64, pub converged: bool, pub residual_history: Vec<(u64, Vec<(String, f64)>)>, pub final_time: String }
 ```
@@ -1403,9 +1430,15 @@ pub struct ReportImage { pub caption: String, pub file_name: String, pub png: Ve
 pub struct KeyResult { pub label: String, pub value: String, pub status: Option<Verdict> }
 pub enum Verdict { Pass, Fail }
 pub fn build_report_data(results: &ResultsDir, case: &Case) -> Result<ReportData, ReportError>;
+pub fn build_report_data_with_config(results: &ResultsDir, case: &Case, config_dir: Option<&Path>) -> Result<ReportData, ReportError>; // additive wave 13 (W13-2): config_dir = config root DIR for <DIR>/fema/materials.toml; build_report_data delegates with None
+// additive wave 13 (W13-3): ReportError::io(path: &Path, source: std::io::Error) attaches path context
 pub fn render_images(rs: &ResultSet, opts: &ImageOptions) -> Result<Vec<ReportImage>, ReportError>;  // software rasterizer
 pub fn write_html(data: &ReportData, out_dir: &Path) -> Result<PathBuf, ReportError>;   // report/report.html (self-contained, base64 images)
 pub fn write_pdf(data: &ReportData, out_dir: &Path) -> Result<PathBuf, ReportError>;    // report/report.pdf via typst
+// additive wave 13: ReportError::io(path, source) with path context.
+// additive M4-25 report image selection: existing <results>/report/images/viewport_*.png are read in sorted
+// path order as ReportImage { caption: "Viewport image (<filename>)", file_name: "images/<filename>" } and
+// win over automatic rasterized images when present (rasterizer skipped; embedded even when [output].images=false).
 ```
 
 ---
@@ -1421,13 +1454,22 @@ pub struct RunOptions {
     pub results_dir: Option<PathBuf>,           // default LoadedCase::results_dir()
     pub threads: Option<usize>,                 // overrides [solver] threads
     pub report: Option<Vec<ReportFormat>>,      // overrides [output] report
+    pub config_dir: Option<PathBuf>,            // wave 12 (W12-1): config root DIR; Some loads <DIR>/fema/materials.toml over builtins, None = load_default()
 }
 // derive: Debug, Clone
-pub struct RunOutcome { pub results_dir: PathBuf, pub summary: Option<Summary>, pub quality: Option<MeshQualityReport>, pub stage_times: Vec<(Stage, Duration)> }
+pub struct RunOutcome { pub results_dir: PathBuf, pub summary: Option<Summary>, pub quality: Option<MeshQualityReport>, pub stage_times: Vec<(Stage, Duration)>, pub check_mesh: Option<CheckMeshSummary> /* additive wave 14 (M5-18/W14-9): CFD runs populate the parsed checkMesh summary; None for FEM runs */ }
 pub fn run(case_path: &Path, opts: &RunOptions, ctx: &RunContext) -> Result<RunOutcome, PipelineError>;
 pub fn run_loaded(case: &LoadedCase, opts: &RunOptions, ctx: &RunContext) -> Result<RunOutcome, PipelineError>;
-// (`fema check` logic lives in fema-cli, task M1-30; the GUI calls Case::validate directly.)
+// (`fema check` logic was moved additively to fema-pipeline::check in wave 7 (M4-24) so
+// the GUI can share it; the CLI renders the output and keeps the exit-code mapping.)
 pub fn regenerate_report(results_dir: &Path, formats: &[ReportFormat], ctx: &RunContext) -> Result<Vec<PathBuf>, PipelineError>;
+// additive wave 13 (W13-2..5):
+pub fn report_formats(case: &Case, override_formats: Option<&[ReportFormat]>) -> Vec<ReportFormat>;
+pub fn regenerate_report_with_config(results_dir: &Path, formats: &[ReportFormat], config_dir: Option<&Path>, ctx: &RunContext) -> Result<Vec<PathBuf>, PipelineError>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportRegeneration { pub formats: Vec<ReportFormat>, pub written: Vec<PathBuf> }
+pub fn regenerate_report_from_results(results_dir: &Path, config_dir: Option<&Path>, ctx: &RunContext) -> Result<ReportRegeneration, PipelineError>;
+// regenerate_report delegates with None; from_results loads case.toml once, derives formats via report_formats, returns formats+written paths.
 // derive: Debug, thiserror::Error
 pub enum PipelineError {
     #[error("{0}")] Case(#[from] CaseError),
@@ -1467,7 +1509,18 @@ pub struct AppState {
     pub library: Arc<MaterialLibrary>,
     pub tools: ToolPaths,
     pub scene_version: u64,                      // bump when geometry/mesh/results change → renderer re-uploads
+    // Additive extensions (waves 6–8, recorded):
+    pub recent_files: Vec<PathBuf>,              // wave 6 (M4-01); canonicalized on push
+    pub tool_status: Vec<fema_pipeline::check::CheckLine>,   // wave 7 (M4-24); refreshed by Validate
+    pub save_confirm: Option<PathBuf>,           // wave 7 (M4-24); pending "Save anyway?" target, cleared on every save attempt/open
+    pub probe_visibility: BTreeSet<String>,      // wave 8 (M4-23); seeded on thermal load_results, toggled by probe_plot, cleared by clear_derived
+    pub gui_config_override: Option<PathBuf>,    // wave 8 remediation; test-only override of ~/.config/fema/gui.toml
+    pub log_auto_scroll: bool,                   // wave 9 (M4-16); log-panel auto-scroll toggle (default true)
+    pub streamline_cache: HashMap<u64, Vec<fema_post::streamline::Streamline>>, // wave 10 (M4-22); keyed by settings/step, cleared on result/settings change
+    pub export_watermark: bool,                  // wave 14 (M4-25); case-name + date watermark on viewport captures
+    pub export_request: Option<ExportAction>,    // wave 14 (M4-25); pending Export image…/Use in report action handled after frame render
 }
+pub enum ExportAction { SaveImage, UseInReport }  // additive wave 14 (M4-25)
 #[derive(Default)] pub struct Selection { pub faces: BTreeSet<EntityTag>, pub hovered_face: Option<EntityTag> }
 pub enum TreeItem { None, Geometry, Group(String), Material(usize), Bc(usize), Load(usize), Mesh, Analysis, Results }
 pub struct ViewSettings {
@@ -1477,10 +1530,31 @@ pub struct ViewSettings {
     pub display: DisplayMode,                    // Geometry | Mesh | Result
     pub contour: ContourSettings,                // field, component, auto_range, min, max, colormap, bands
     pub deform_scale: f64, pub animate: bool,
+    pub animate_hz: f64, pub show_original: bool, // wave 10 (M4-19); display frequency 0.5–5 Hz and undeformed wireframe toggle
     pub vectors: Option<VectorSettings>, pub streamlines: Option<StreamlineSettings>,
+}
+// wave 10 (M4-20/M4-22) concrete settings shapes (fema-gui::state):
+pub enum VectorColorMode { Solid, Magnitude }
+pub struct VectorSettings { pub field: Option<String>, pub density: usize, pub scale: f64, pub color_mode: VectorColorMode, pub colormap: Colormap }
+pub enum StreamlineSeedMode { Points, FaceGroup, Plane }
+pub enum StreamlineColorBy { VelocityMagnitude, Pressure }
+pub struct StreamlineSettings {
+    pub field: Option<String>, pub scalar_field: Option<String>, pub color_by: StreamlineColorBy,
+    pub seed_mode: StreamlineSeedMode, pub seed_points: Vec<Vec3>, pub seed_group: Option<String>,
+    pub seed_faces: Vec<EntityTag>, pub plane_origin: Vec3, pub plane_normal: Vec3,
+    pub plane_spacing: f64, pub max_count: usize, pub max_steps: usize, pub step_rel: f64,
+    pub both_directions: bool, pub seed: u64, pub colormap: Colormap, pub bands: usize,
+    pub auto_range: bool, pub min: f64, pub max: f64,
 }
 pub struct LoadedResults { pub dir: PathBuf, pub set: Arc<ResultSet>, pub skin: Arc<SkinMesh>, pub step: usize }
 pub struct LogLine { pub level: LogLevel, pub source: String, pub text: String }
+// wave 9/10 additive JobState/JobEvent details (M4-16/M5-19):
+// JobState { kind: Option<JobKind>, progress: Option<(String,f32)>, cancel: Arc<CancelToken>,
+//   events: Receiver<JobEvent>, stage: Option<Stage>, toast: Option<String>,
+//   residuals: Vec<ResidualPoint> /* cap 2000 */ }
+// JobEvent { Stage(Stage), Progress{message,fraction}, Log{level,source,line}, Done(JobResult),
+//   Residuals{iteration: u64, time: Option<f64>, values: Vec<(String,f64)>} }
+// ResidualPoint { iteration: u64, time: Option<f64>, values: Vec<(String,f64)> }
 ```
 
 ---

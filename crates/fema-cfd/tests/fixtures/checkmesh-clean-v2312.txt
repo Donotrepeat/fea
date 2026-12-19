@@ -1,0 +1,57 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  v2312                                 |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+Build  : 8e238d7c1c on Linux
+Exec   : checkMesh -allGeometry -allTopology
+Date   : Nov 17 2026
+Time   : 10:24:15
+Host   : localhost
+PID    : 4321
+
+Create time
+
+Create polyMesh for time = 0
+
+Time = 0
+Mesh stats
+    points:           98374
+    internal points:  665
+    faces:            275672
+    internal faces:   249803
+    cells:            88267
+    faces per cell:   5.95
+    boundary patches: 5
+    point zones:      0
+    face zones:       0
+    cell zones:       0
+
+Overall domain bounding box (0 0 0) (2.27978 0.184 0.184)
+Volume: 0.0161769 m^3
+Cell volume: 1.5e-07 to 4.3e-07
+Face area: 4.2e-07 to 1.9e-05
+
+Checking geometry...
+    Overall domain bounding box (0 0 0) (2.27978 0.184 0.184)
+    Mesh has 3 geometrical (non-empty/wedge) directions (1 1 1)
+    Mesh has 3 solution (non-empty) directions (1 1 1)
+    Boundary openness (-3.4e-16 2.1e-16 -5.9e-17) OK.
+    Max cell openness = 3.1e-16 OK.
+    Max aspect ratio = 3.02 OK.
+    Minimum face area = 4.2e-07. Maximum face area = 1.9e-05.  Face area magnitudes OK.
+    Min volume = 1.5e-07. Max volume = 4.3e-07.  Total volume = 0.0161769.  Cell volumes OK.
+    Mesh non-orthogonality Max: 65.3185 average: 8.95421
+    Non-orthogonality check OK.
+      *Above 70 : 3
+      *Above 65 : 21
+    Face pyramids OK, max pyramidal quality = 0.91
+    Max skewness = 1.23456 OK.
+    Mesh geometry OK.
+    Coupled point location match (average 0) OK.
+
+Mesh OK.
+
+End

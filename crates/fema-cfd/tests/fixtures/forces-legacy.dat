@@ -1,0 +1,13 @@
+# Forces summation:
+# CofR       : (0.5 0.5 0.5)
+# dragDir    : (1 0 0)
+# liftDir    : (0 0 1)
+# pitchAxis  : (0 1 0)
+# rho        : 1.2
+# Aref       : 0.1
+# lRef       : 1
+# magUInf    : 10
+# Drag, lift and moment coefficients are calculated with the above data
+# Time        forces(pressure viscous porous)        moments(pressure viscous porous)        total(pressure viscous porous)        total(pressure viscous porous)
+0.001         ((0.52 -0.001 0.0013) (0.00042 1e-06 3e-07) (0 0 0)) ((0.041 -0.012 0.0098) (0.00021 -3e-05 2.4e-05) (0 0 0)) ((0.52 -0.001 0.0013) (0.00042 1e-06 3e-07) (0 0 0)) ((0.041 -0.012 0.0098) (0.00021 -3e-05 2.4e-05) (0 0 0))
+0.002         ((1.04 -0.002 0.0026) (0.00084 2e-06 6e-07) (0 0 0)) ((0.082 -0.024 0.0196) (0.00042 -6e-05 4.8e-05) (0 0 0)) ((1.04 -0.002 0.0026) (0.00084 2e-06 6e-07) (0 0 0)) ((0.082 -0.024 0.0196) (0.00042 -6e-05 4.8e-05) (0 0 0))

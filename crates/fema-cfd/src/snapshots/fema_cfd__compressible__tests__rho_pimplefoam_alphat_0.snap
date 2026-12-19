@@ -1,0 +1,50 @@
+---
+source: crates/fema-cfd/src/compressible.rs
+expression: "rendered(\"0/alphat\", field(&files, \"0/alphat\"))"
+---
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  v2312                                 |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    location    "0";
+    object      alphat;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+dimensions [1 -1 -1 0 0 0 0];
+internalField uniform 0;
+boundaryField
+{
+    background
+    {
+        type compressible::alphatWallFunction;
+        Prt 0.85;
+        value uniform 0;
+    }
+    inlet_face
+    {
+        type calculated;
+        value uniform 0;
+    }
+    outlet_face
+    {
+        type calculated;
+        value uniform 0;
+    }
+    walls
+    {
+        type compressible::alphatWallFunction;
+        Prt 0.85;
+        value uniform 0;
+    }
+}
+
+// ************************************************************************* //

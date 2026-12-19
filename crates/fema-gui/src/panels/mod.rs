@@ -1,5 +1,7 @@
 //! GUI panels — task M4-10.
 
+pub(crate) mod common;
+
 pub mod tree;
 
 pub mod groups;
@@ -19,3 +21,5 @@ pub mod validation;
 pub mod results;
 
 pub mod cfd;
+
+pub mod properties;

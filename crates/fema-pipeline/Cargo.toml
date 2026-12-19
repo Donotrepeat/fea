@@ -16,17 +16,22 @@ fema-structural.workspace = true
 fema-thermal.workspace = true
 fema-cfd.workspace = true
 fema-post.workspace = true
-fema-report.workspace = true
+fema-report = { workspace = true, default-features = false }
 anyhow.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
+fema-testkit.workspace = true
 tempfile.workspace = true
 insta.workspace = true
 
 [features]
+default = ["pdf"]
+pdf = ["fema-report/pdf"]
 test-gmsh = []
 test-openfoam = []

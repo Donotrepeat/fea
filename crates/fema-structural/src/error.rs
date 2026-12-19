@@ -5,6 +5,7 @@
 //! (missing material properties, unsupported features, insufficient constraints).
 
 use fema_core::Cancelled;
+use fema_core::ids::NodeIdx;
 use fema_fem::SolverError;
 use fema_fem::error::FemError;
 use thiserror::Error;
@@ -41,9 +42,50 @@ pub enum StructuralError {
         /// What is wrong, including the offending value.
         reason: String,
     },
+    /// The face group of a *distributing* (`rbe3`) remote load is degenerate:
+    /// it has zero total area, or its area-inertia tensor is so close to
+    /// singular (dimensionless eigenvalue ratio `λ_min/λ_max < 1e-12` — a
+    /// sliver- or line-like patch) that no equivalent traction exists.
+    /// Remedy: distribute over a bigger, better-shaped/meshed face group.
+    #[error(
+        "load[{load_index}] (remote, group '{group}'): the face group is \
+             degenerate (zero total area or singular area-inertia tensor); \
+             an equivalent distributing traction needs a bigger, \
+             better-meshed face group"
+    )]
+    DegenerateRemoteGroup {
+        /// Zero-based index into `Case::loads` of the offending remote load.
+        load_index: usize,
+        /// Name of the degenerate group.
+        group: String,
+    },
+    /// A face node of a *rigid* (`rbe2`) remote load is already constrained:
+    /// it is prescribed by a support or tied by another rigid coupling.
+    /// `DofMapBuilder::tie` rejects overlapping constraints, so the load is
+    /// rejected naming the load and the offending mesh node.
+    #[error(
+        "load[{load_index}] (remote, rigid): node {node} is already prescribed \
+             by a support or tied by another rigid remote coupling; remove the \
+             overlapping support/coupling"
+    )]
+    RbeConflict {
+        /// Zero-based index into `Case::loads` of the offending rigid load.
+        load_index: usize,
+        /// Mesh node index whose structural DOF is already constrained.
+        node: NodeIdx,
+    },
     /// This structural feature is not implemented yet.
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// A material required by the analysis has no density.
+    #[error("material '{material}' has no density (required for modal analysis)")]
+    MissingDensity {
+        /// Name of the offending material.
+        material: String,
+    },
+    /// Eigenvalue solver failure (from `fema_fem::eigen`).
+    #[error(transparent)]
+    Eigen(#[from] fema_fem::EigenError),
     /// The model is insufficiently constrained for the requested solve.
     #[error("model is insufficiently constrained: {0}")]
     Unconstrained(String),

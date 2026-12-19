@@ -20,6 +20,21 @@
 //!   `From<&str>`/`From<String>` conversions fall back to a quoted
 //!   [`FoamValue::Str`] for anything that is not a valid word, so a stray
 //!   space can never silently corrupt a case file.
+//! - **Keys** (additive, task M5-10): besides plain words, two standard
+//!   OpenFOAM tutorial key forms are accepted:
+//!   * **compound keyword keys** — unquoted keys built from word characters,
+//!     parentheses, commas, `*`, `|`, `+`, `.`, `-`, `[`, `]` — e.g. the
+//!     `fvSchemes` term keys `div(phi,U)` and
+//!     `div((nuEff*dev2(T(grad(U)))))`. OpenFOAM's dictionary reader merges
+//!     these tokens into one key (every tutorial writes them this way, and
+//!     the scheme lookup *requires* the exact unquoted spelling: a quoted
+//!     key would be matched literally, not as the term name).
+//!   * **quoted string keys** — keys already wrapped in double quotes with
+//!     no inner quote — e.g. the `fvSolution` solver-selection regexes
+//!     `"(U|k|omega)"` (every ESI tutorial quotes those).
+//!
+//! Any other key is rendered as a quoted string with a warning by
+//! [`FoamDict::render`] and rejected by [`FoamDict::validate`].
 //!
 //! # OpenFOAM parity test
 //!
@@ -85,6 +100,44 @@ pub enum FoamDictError {
 #[must_use]
 pub fn is_valid_word(word: &str) -> bool {
     !word.is_empty() && word.chars().all(is_valid_word_char)
+}
+
+/// Returns `true` if `key` is usable as a dictionary key: a valid word, a
+/// compound keyword (`div(phi,U)`, `div((nuEff*dev2(T(grad(U)))))`) or an
+/// already-quoted string (`"(U|k|omega)"`). See the module docs.
+#[must_use]
+pub fn is_valid_key(key: &str) -> bool {
+    is_valid_word(key) || is_compound_keyword(key) || is_quoted_key(key)
+}
+
+/// Returns `true` if `key` is an unquoted compound keyword: only word
+/// characters, parentheses, commas, `*`, `|`, `+`, `.`, `-`, `[`, `]` — the
+/// forms OpenFOAM tutorials use for scheme term keys and relaxation regexes.
+///
+/// Note that this accepts characters (`,`, `(`, `)`, `*`, `|`, `+`) that a
+/// plain [`is_valid_word`] rejects: the OpenFOAM dictionary reader merges
+/// them into one key token, which is exactly how every tutorial writes
+/// `div(phi,U)`-style keys.
+#[must_use]
+pub fn is_compound_keyword(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|character| character.is_alphanumeric() || "_-*|+().,[]".contains(character))
+}
+
+/// Returns `true` if `key` is already a quoted string literal (starts and
+/// ends with `"`, no inner `"`, no control characters) — the tutorial form
+/// of solver-selection regex keys such as `"(U|k|omega)"`.
+#[must_use]
+pub fn is_quoted_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    bytes.len() >= 2
+        && bytes[0] == b'"'
+        && bytes[bytes.len() - 1] == b'"'
+        && !bytes[1..bytes.len() - 1]
+            .iter()
+            .any(|&b| b == b'"' || b < 0x20)
 }
 
 /// Single-character test backing [`is_valid_word`].
@@ -234,7 +287,7 @@ impl FoamDict {
     /// offending entry is reported as [`FoamDictError::InvalidEntry`].
     pub fn validate(&self) -> Result<(), FoamDictError> {
         for (key, value) in &self.entries {
-            if !is_valid_word(key) {
+            if !is_valid_key(key) {
                 return Err(FoamDictError::InvalidEntry {
                     key: key.clone(),
                     source: Box::new(FoamDictError::InvalidWord { word: key.clone() }),
@@ -251,9 +304,10 @@ impl FoamDict {
     fn render_into(&self, output: &mut String, indent: usize) {
         let padding = "    ".repeat(indent);
         for (key, value) in &self.entries {
+            let rendered_key = render_key(key);
             if let FoamValue::Dict(dict) = value {
                 output.push_str(&padding);
-                output.push_str(key);
+                output.push_str(&rendered_key);
                 output.push('\n');
                 output.push_str(&padding);
                 output.push_str("{\n");
@@ -262,7 +316,7 @@ impl FoamDict {
                 output.push_str("}\n");
             } else {
                 output.push_str(&padding);
-                output.push_str(key);
+                output.push_str(&rendered_key);
                 output.push(' ');
                 output.push_str(&render_value(value));
                 output.push_str(";\n");
@@ -400,6 +454,22 @@ pub fn foam_file_checked(
     }
     body.validate()?;
     Ok(foam_file(class, object, location, body))
+}
+
+/// Renders a dictionary key: valid words, compound keywords and already
+/// quoted keys verbatim (the tutorial forms, see [`is_valid_key`]); anything
+/// else as a quoted string with a warning (a quoted string is valid OpenFOAM
+/// syntax), mirroring [`render_value`].
+fn render_key(key: &str) -> String {
+    if is_valid_word(key) || is_compound_keyword(key) || is_quoted_key(key) {
+        key.to_owned()
+    } else {
+        tracing::warn!(
+            key,
+            "invalid OpenFOAM dictionary key rendered as a quoted string"
+        );
+        quote_string(key)
+    }
 }
 
 fn render_value(value: &FoamValue) -> String {
@@ -802,13 +872,65 @@ mod tests {
         assert_eq!(dict.render(0), "application simpleFoam;\n");
     }
 
+    /// Compound keyword keys (fvSchemes term keys, task M5-10) render
+    /// verbatim and validate.
+    #[test]
+    fn compound_keyword_keys_render_verbatim() {
+        let mut div = FoamDict::new();
+        div.set("div(phi,U)", "bounded Gauss linearUpwind grad(U)")
+            .set(
+                "div((nuEff*dev2(T(grad(U)))))",
+                FoamValue::Raw("Gauss linear".to_owned()),
+            );
+        assert_eq!(
+            div.render(0),
+            "div(phi,U) \"bounded Gauss linearUpwind grad(U)\";\n\
+             div((nuEff*dev2(T(grad(U))))) Gauss linear;\n"
+        );
+        assert!(div.validate().is_ok());
+        assert!(is_compound_keyword("div(phi,U)"));
+        assert!(is_compound_keyword(".*"));
+        assert!(!is_compound_keyword("a b"), "whitespace is not allowed");
+        assert!(!is_compound_keyword(""), "empty is not allowed");
+        assert!(!is_compound_keyword("a;b"), "semicolons are not allowed");
+    }
+
+    /// Quoted regex keys (fvSolution solver selection, task M5-10) keep
+    /// their quotes and validate. The key carries the quote characters
+    /// verbatim (tutorial style).
+    #[test]
+    fn quoted_regex_keys_keep_their_quotes() {
+        let mut solvers = FoamDict::new();
+        solvers.sub("\"(U|k|omega)\"").set("solver", "smoothSolver");
+        assert!(solvers.validate().is_ok());
+        assert_eq!(
+            solvers.render(0),
+            "\"(U|k|omega)\"\n{\n    solver smoothSolver;\n}\n"
+        );
+        assert!(is_quoted_key("\"(U|k|omega)\""));
+        assert!(!is_quoted_key("\"a\"b\""), "inner quotes are rejected");
+        assert!(!is_quoted_key("\"a"), "an opening quote alone is not a key");
+    }
+
+    /// A key that is neither a word nor a compound keyword nor quoted is
+    /// quoted by `render` (valid syntax) and rejected by `try_render`.
+    #[test]
+    fn invalid_keys_are_quoted_by_render_and_rejected_by_validate() {
+        let mut dict = FoamDict::new();
+        dict.set("a b", 1_i64);
+        assert_eq!(dict.render(0), "\"a b\" 1;\n");
+        let error = dict
+            .try_render(0)
+            .expect_err("invalid key must be rejected");
+        assert!(
+            matches!(error, FoamDictError::InvalidEntry { ref key, .. } if key == "a b"),
+            "unexpected error: {error}"
+        );
+    }
+
     /// Real-OpenFOAM parity check (task M5-01 acceptance): a rendered
     /// dictionary must be accepted — and expanded key-for-key — by
     /// `foamDictionary -expand`. Only run with `--features test-openfoam`.
-    ///
-    /// NOTE: `fema_testkit::require_tool` (M0-14) is not implemented yet, so
-    /// the test gates on `ToolPaths::detect()` directly; once M0-14 lands,
-    /// switch to `fema_testkit::require_tool(Tool::OpenFoam)`.
     #[test]
     #[cfg_attr(
         not(feature = "test-openfoam"),
@@ -817,10 +939,9 @@ mod tests {
     fn round_trips_through_foam_dictionary() {
         use fema_core::{RunContext, ToolPaths};
 
-        let env = match crate::env::discover(&ToolPaths::detect()) {
-            Ok(env) => env,
-            Err(err) => panic!("test-openfoam enabled but no OpenFOAM found: {err}"),
-        };
+        let _ = fema_testkit::require_tool(fema_core::Tool::OpenFoam);
+        let env = crate::env::discover(&ToolPaths::detect())
+            .expect("OpenFOAM must be discoverable after require_tool succeeded");
         let ctx = RunContext::new_silent();
 
         // A representative dictionary exercising every value kind.

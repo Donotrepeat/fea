@@ -1,0 +1,39 @@
+# A weird-but-legal case (task M4-24 round-trip battery): comments
+# everywhere, top-level tables in an unusual order, E-notation floats and
+# spread-out inline tables. Everything here must parse with the CLI
+# (`LoadedCase::load`), survive the GUI save path (`Case::save`) unchanged
+# in value, and re-parse to the identical `Case`.
+
+[solver]
+threads = 4
+
+[geometry]
+file = "box.msh"
+
+[case]
+name = "weird-but-legal"
+analysis = "structural.static"
+description = "reordered tables, comments, E-notation floats"
+
+[groups]
+clamp = { faces = [ 1 , 2 ] }
+tip = { faces = [ 3 ] }
+
+[[material]]
+name = "steel"
+model = "isotropic"
+youngs_modulus = 2.1E11   # Pa
+poisson_ratio = 3.0e-1
+density = 7.85e3          # kg/m^3
+
+[[bc]]
+type = "fixed"
+group = "clamp"
+
+[[load]]
+type = "force"
+group = "tip"
+vector = [ 0.0 , 0.0 , -1.0E2 ]
+
+[mesh]
+size = 1.0e-2

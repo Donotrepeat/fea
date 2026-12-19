@@ -169,6 +169,9 @@ struct EigenCtx<'a> {
     shift_eff: f64,
     n_modes: usize,
     tol: f64,
+    /// Frobenius norm `‖K‖_F`, the reference scale of the roundoff floor in
+    /// [`residual`] (rigid-body modes have `Kφ` at roundoff level).
+    k_fro: f64,
 }
 
 /// Outcome of a Ritz check on the current tridiagonal `T`.
@@ -277,6 +280,7 @@ pub fn shift_invert_lanczos(
         "shift-invert Lanczos starting"
     );
 
+    let k_fro = k.val().iter().map(|&v| v * v).sum::<f64>().sqrt();
     let ctx = EigenCtx {
         k,
         m,
@@ -285,6 +289,7 @@ pub fn shift_invert_lanczos(
         shift_eff,
         n_modes,
         tol,
+        k_fro,
     };
 
     // Deterministic random start vector, normalized to M-norm 1. The cached
@@ -463,9 +468,11 @@ fn is_pos(x: f64) -> bool {
 }
 
 /// Relative residual `‖Kφ − λMφ‖ / max(‖Kφ‖, |λ|·‖Mφ‖)` with all norms
-/// Euclidean. A vanishing denominator (exact null pair, e.g. a rigid-body
-/// mode) counts as converged.
-fn residual(k: &SpMat, phi: &[f64], mphi: &[f64], lam: f64) -> f64 {
+/// Euclidean. A numerical null pair — both `‖Kφ‖` and `|λ|·‖Mφ‖` at the
+/// roundoff level `~eps·‖K‖_F·‖φ‖` (e.g. a rigid-body mode with λ ≈ 0 and
+/// `Kφ` = cancellation noise) — counts as converged (residual 0): the ratio
+/// would otherwise be O(1) for a perfectly legitimate rigid mode.
+fn residual(k: &SpMat, phi: &[f64], mphi: &[f64], lam: f64, k_fro: f64) -> f64 {
     let kphi = spmv(k, phi);
     let num2 = kphi
         .iter()
@@ -476,7 +483,10 @@ fn residual(k: &SpMat, phi: &[f64], mphi: &[f64], lam: f64) -> f64 {
         })
         .sum::<f64>();
     let den = norm2(&kphi).max(lam.abs() * norm2(mphi));
-    if den == 0.0 { 0.0 } else { num2.sqrt() / den }
+    // Roundoff floor: computing `Kφ` for a null vector cancels to noise of
+    // order eps·‖K‖_F·‖φ‖; a generous multiple covers accumulation.
+    let floor = 1024.0 * f64::EPSILON * k_fro * norm2(phi);
+    if den <= floor { 0.0 } else { num2.sqrt() / den }
 }
 
 /// Checks the Ritz pairs of the current tridiagonal `T` against the
@@ -558,7 +568,7 @@ fn ritz_check(
         for p in mphi.iter_mut() {
             *p /= scale;
         }
-        let res = residual(ctx.k, &phi, &mphi, lam);
+        let res = residual(ctx.k, &phi, &mphi, lam, ctx.k_fro);
         if res < ctx.tol {
             got += 1;
         }

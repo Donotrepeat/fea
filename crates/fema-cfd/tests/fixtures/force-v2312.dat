@@ -1,0 +1,5 @@
+# Force
+# CofR       : (0.5 0.5 0.5)
+# Time       total_x        total_y        total_z        pressure_x     pressure_y     pressure_z     viscous_x      viscous_y      viscous_z
+0.001        (0.52042 -0.001 0.0026) (0.52 -0.001 0.0013) (0.00042 2e-06 6e-07)
+0.002        (1.04084 -0.002 0.0052) (1.04 -0.002 0.0026) (0.00084 4e-06 1.2e-06)

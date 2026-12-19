@@ -11,6 +11,9 @@ workspace = true
 [dependencies]
 serde.workspace = true
 toml.workspace = true
+# Post-processing of the serialized case file (inline tables for `[groups]`,
+# header comment, dropping default sections).
+toml_edit = { version = "0.25", default-features = false, features = ["display", "parse"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -84,6 +84,12 @@ impl MaterialLibrary {
         Arc::clone(&BUILTIN)
     }
 
+    /// An owned clone of the built-in library (for callers that need a
+    /// `MaterialLibrary` by value).
+    pub fn builtin_owned() -> Self {
+        Self::clone(&*Self::builtin())
+    }
+
     /// Parses a `[[material]]`-based TOML document and validates every entry.
     ///
     /// Materials are stored under their names; for duplicate names (or names
@@ -107,19 +113,37 @@ impl MaterialLibrary {
     }
 
     /// The material set fema runs with by default: the built-ins overlaid with
-    /// the user file. A missing user file is normal; a user file that exists
-    /// but is unreadable or unparsable aborts with an error naming the file.
+    /// the user file (contracts §4.2). A missing user file is normal; a user
+    /// file that exists but is unreadable or unparsable aborts with an error
+    /// naming the file.
     pub fn load_default() -> Result<Self, MaterialError> {
-        let mut library = (*Self::builtin()).clone();
-        let Some(path) = Self::user_file_path() else {
+        let dirs = dirs::config_dir();
+        if dirs.is_none() {
             debug!("no user config directory; using built-in materials only");
-            return Ok(library);
+        }
+        Self::load_user(dirs.as_deref())
+    }
+
+    /// [`MaterialLibrary::builtin`] overlaid with the user material file under
+    /// the config root `dirs` (`<dirs>/fema/materials.toml`) — the
+    /// explicit-directory variant of [`MaterialLibrary::load_default`]. The
+    /// CLI `--config <dir>` flag supplies `dirs` to override the default
+    /// location (mostly for tests); `None` skips the user file entirely and
+    /// yields the built-ins unchanged.
+    ///
+    /// User entries replace built-ins of the same name (case-insensitive,
+    /// warned via `tracing`). A missing user file is normal; an existing but
+    /// unreadable or unparsable file aborts with an error naming the file.
+    pub fn load_user(dirs: Option<&Path>) -> Result<Self, MaterialError> {
+        let Some(dirs) = dirs else {
+            return Ok((*Self::builtin()).clone());
         };
+        let path = dirs.join("fema").join("materials.toml");
         if !path.exists() {
             debug!(path = %path.display(), "no user material file; using built-ins only");
-            return Ok(library);
+            return Ok((*Self::builtin()).clone());
         }
-
+        let mut library = (*Self::builtin()).clone();
         library.load_user_overlay(&path)?;
         Ok(library)
     }
@@ -623,6 +647,98 @@ mod tests {
         assert!(
             matches!(&err, MaterialError::InFile { source, .. } if matches!(source.as_ref(), MaterialError::Io(_))),
             "expected a wrapped I/O error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn load_user_none_skips_the_user_file() {
+        let library = MaterialLibrary::load_user(None).unwrap();
+        for name in BUILTIN_NAMES {
+            assert_eq!(library.source(name), Some(MaterialSource::BuiltIn));
+        }
+        assert_eq!(library.names().len(), BUILTIN_NAMES.len());
+    }
+
+    #[test]
+    fn load_user_overrides_builtins_from_the_config_dir() {
+        let dir = TempDir::new().unwrap();
+        let fema = dir.path().join("fema");
+        std::fs::create_dir(&fema).unwrap();
+        std::fs::write(
+            fema.join("materials.toml"),
+            r#"
+            [[material]]
+            name = "Steel"
+            model = "isotropic"
+            youngs_modulus = 123e9
+            poisson_ratio = 0.3
+            "#,
+        )
+        .unwrap();
+
+        let library = MaterialLibrary::load_user(Some(dir.path())).unwrap();
+
+        // The user definition replaces the built-in and carries its values.
+        assert_eq!(library.source("Steel"), Some(MaterialSource::User));
+        match &library.get("Steel").unwrap().elastic {
+            Some(crate::material::Elastic::Isotropic { youngs_modulus, .. }) => {
+                assert_eq!(*youngs_modulus, 123e9);
+            }
+            other => panic!("Steel should be isotropic, got {other:?}"),
+        }
+        // All other built-ins survive the overlay untouched.
+        assert_eq!(library.source("Copper"), Some(MaterialSource::BuiltIn));
+        assert_eq!(library.names().len(), BUILTIN_NAMES.len());
+    }
+
+    #[test]
+    fn load_user_overrides_builtins_case_insensitively() {
+        let dir = TempDir::new().unwrap();
+        let fema = dir.path().join("fema");
+        std::fs::create_dir(&fema).unwrap();
+        std::fs::write(
+            fema.join("materials.toml"),
+            r#"
+            [[material]]
+            name = "copper"
+            model = "isotropic"
+            youngs_modulus = 100e9
+            poisson_ratio = 0.34
+            "#,
+        )
+        .unwrap();
+
+        let library = MaterialLibrary::load_user(Some(dir.path())).unwrap();
+
+        assert_eq!(library.names().len(), BUILTIN_NAMES.len());
+        assert_eq!(
+            library.get("Copper").map(|m| m.name.as_str()),
+            Some("copper")
+        );
+        assert_eq!(library.source("COPPER"), Some(MaterialSource::User));
+    }
+
+    #[test]
+    fn load_user_without_a_file_gives_the_builtins() {
+        let dir = TempDir::new().unwrap();
+        let library = MaterialLibrary::load_user(Some(dir.path())).unwrap();
+        assert_eq!(library.source("Steel"), Some(MaterialSource::BuiltIn));
+        assert_eq!(library.names().len(), BUILTIN_NAMES.len());
+    }
+
+    #[test]
+    fn load_user_broken_file_names_the_file() {
+        let dir = TempDir::new().unwrap();
+        let fema = dir.path().join("fema");
+        std::fs::create_dir(&fema).unwrap();
+        let path = fema.join("materials.toml");
+        std::fs::write(&path, "not a material file").unwrap();
+
+        let err = MaterialLibrary::load_user(Some(dir.path())).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(path.display().to_string().as_str()),
+            "message should contain the file path: {message}"
         );
     }
 

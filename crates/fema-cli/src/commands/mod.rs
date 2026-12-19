@@ -1,13 +1,16 @@
 //! CLI commands — task M1-30.
+//!
+//! `check`, `run`, `mesh`, `report`, `materials` and `gui` are implemented
+//! here (`report` was wired to the pipeline in task M2-17).
 
-pub mod check;
+pub(crate) mod check;
 
-pub mod mesh;
+pub(crate) mod gui;
 
-pub mod run;
+pub(crate) mod materials;
 
-pub mod report;
+pub(crate) mod mesh;
 
-pub mod materials;
+pub(crate) mod report;
 
-pub mod gui;
+pub(crate) mod run;

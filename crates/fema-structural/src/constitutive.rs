@@ -81,9 +81,10 @@ const VOIGT_PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2)
 /// [`StructuralError::InvalidMaterial`] when `el` is not orthotropic, any
 /// modulus is non-positive, any `|ν_ij| ≥ 0.5`, the compliance matrix is
 /// singular, or the stiffness normal block is not positive definite
-/// (Cholesky test). Note the material name is carried as an empty string:
-/// `Elastic` itself has no name, callers that know one should enrich the
-/// error before surfacing it.
+/// (Cholesky test). Because `Elastic` itself carries no name, the returned
+/// error has an empty `material` field; callers that know the material name
+/// ([`ElasticityTable::new`] via `resolved_d` and [`d_of_material`]) enrich
+/// it before surfacing the error.
 pub fn orthotropic_d(el: &Elastic) -> Result<SMatrix<f64, 6, 6>, StructuralError> {
     let Elastic::Orthotropic {
         e1,
@@ -239,16 +240,28 @@ pub struct ElasticityTable {
 }
 
 impl ElasticityTable {
-    /// Builds one Voigt `D` matrix per material of `m`.
+    /// Builds one Voigt `D` matrix per material of `m`, in **global axes**.
+    ///
+    /// * `Elastic::Isotropic` → [`isotropic_d`].
+    /// * `Elastic::Orthotropic` → [`orthotropic_d`] in the material's local
+    ///   axes, then [`rotate_d`] with the material's orientation
+    ///   ([`Orientation::rotation`], task M2-07). The rotation's **rows**
+    ///   are the local axes expressed in global coordinates
+    ///   (`R e_local = e_global`), the classic transpose-sensitive
+    ///   convention documented on [`rotate_d`]. Without an orientation the
+    ///   local axes coincide with the global ones and a warning is logged
+    ///   once per material.
     ///
     /// # Errors
     /// - [`StructuralError::MissingProperty`] when a material has no elastic model.
-    /// - [`StructuralError::Unsupported`] for orthotropic materials (M2-06/M2-07).
+    /// - [`StructuralError::InvalidMaterial`] for an invalid orthotropic
+    ///   elasticity (see [`orthotropic_d`]) or an orientation whose axes are
+    ///   zero/parallel.
     pub fn new(m: &ElementMaterials) -> Result<Self, StructuralError> {
         let d = m
             .materials
             .iter()
-            .map(|resolved| d_of_material(&resolved.material))
+            .map(resolved_d)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { d })
     }
@@ -267,7 +280,66 @@ impl ElasticityTable {
     }
 }
 
+/// Attaches `material` to an [`StructuralError::InvalidMaterial`] produced by
+/// [`orthotropic_d`] (which only sees the unnamed [`Elastic`] model).
+fn name_invalid_material(material: &str, error: StructuralError) -> StructuralError {
+    match error {
+        StructuralError::InvalidMaterial {
+            material: ref existing,
+            reason,
+        } if existing.is_empty() => StructuralError::InvalidMaterial {
+            material: material.to_owned(),
+            reason,
+        },
+        other => other,
+    }
+}
+
+/// Constitutive matrix for one resolved material in global axes: isotropic
+/// without rotation, orthotropic rotated by its optional orientation
+/// (task M2-07).
+fn resolved_d(resolved: &ResolvedMaterial) -> Result<SMatrix<f64, 6, 6>, StructuralError> {
+    let Some(elastic) = &resolved.material.elastic else {
+        return Err(StructuralError::MissingProperty {
+            material: resolved.material.name.clone(),
+            property: "elastic model",
+            needed_for: "structural analysis",
+        });
+    };
+    match elastic {
+        Elastic::Isotropic { .. } => d_of_material(&resolved.material),
+        Elastic::Orthotropic { .. } => {
+            let local = orthotropic_d(elastic)
+                .map_err(|err| name_invalid_material(&resolved.material.name, err))?;
+            match &resolved.orientation {
+                Some(orientation) => {
+                    let rot =
+                        orientation
+                            .rotation()
+                            .map_err(|err| StructuralError::InvalidMaterial {
+                                material: resolved.material.name.clone(),
+                                reason: format!("invalid material orientation: {err}"),
+                            })?;
+                    Ok(rotate_d(&local, &rot))
+                }
+                None => {
+                    tracing::warn!(
+                        material = %resolved.material.name,
+                        "orthotropic material has no orientation; its local axes \
+                         coincide with the global axes (e1 = x, e2 = y, e3 = z)"
+                    );
+                    Ok(local)
+                }
+            }
+        }
+    }
+}
+
 /// Constitutive matrix for a single validated material, in global axes.
+///
+/// Isotropic materials need no orientation; an orthotropic material uses
+/// its local axes as global axes here (use [`ElasticityTable::new`] to honor
+/// a resolved [`Orientation`](fema_core::material::Orientation)).
 ///
 /// # Errors
 /// See [`ElasticityTable::new`].
@@ -284,10 +356,100 @@ pub fn d_of_material(material: &Material) -> Result<SMatrix<f64, 6, 6>, Structur
             youngs_modulus,
             poisson_ratio,
         } => Ok(isotropic_d(*youngs_modulus, *poisson_ratio)),
-        Elastic::Orthotropic { .. } => Err(StructuralError::Unsupported(
-            "orthotropic materials: implemented in M2-06/M2-07".to_string(),
-        )),
+        Elastic::Orthotropic { .. } => {
+            orthotropic_d(elastic).map_err(|err| name_invalid_material(&material.name, err))
+        }
     }
+}
+
+/// Error resolving a tetrahedron's material through [`ElementMaterials`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MaterialLookupError {
+    /// `tet_material` has no entry for the tetrahedron.
+    MissingAssignment { tet: usize, covered: usize },
+    /// The material index lies outside a material or elasticity table.
+    MissingTableEntry {
+        tet: usize,
+        material: usize,
+        table: &'static str,
+        entries: usize,
+    },
+}
+
+impl std::fmt::Display for MaterialLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingAssignment { tet, covered } => write!(
+                f,
+                "tetrahedron {tet} has no resolved material (the materials table covers {covered} tets)"
+            ),
+            Self::MissingTableEntry {
+                tet,
+                material,
+                table,
+                entries,
+            } => write!(
+                f,
+                "tetrahedron {tet} references material index {material}, but the {table} has only {entries} entries"
+            ),
+        }
+    }
+}
+
+impl MaterialLookupError {
+    /// Maps to the `FemError` used by element assembly callbacks.
+    pub(crate) fn into_fem(self) -> fema_fem::error::FemError {
+        fema_fem::error::FemError::InvalidInput(self.to_string())
+    }
+
+    /// Maps to the `StructuralError` used by structural case loops.
+    pub(crate) fn into_structural(self) -> StructuralError {
+        StructuralError::Invalid(self.to_string())
+    }
+}
+
+/// Resolves tetrahedron `tet` to its material index and [`ResolvedMaterial`].
+pub(crate) fn tet_material(
+    materials: &ElementMaterials,
+    tet: usize,
+) -> Result<(usize, &ResolvedMaterial), MaterialLookupError> {
+    let material =
+        *materials
+            .tet_material
+            .get(tet)
+            .ok_or(MaterialLookupError::MissingAssignment {
+                tet,
+                covered: materials.tet_material.len(),
+            })? as usize;
+    let resolved =
+        materials
+            .materials
+            .get(material)
+            .ok_or(MaterialLookupError::MissingTableEntry {
+                tet,
+                material,
+                table: "material table",
+                entries: materials.materials.len(),
+            })?;
+    Ok((material, resolved))
+}
+
+/// Resolves tetrahedron `tet` to its global-axes elasticity matrix in `table`.
+pub(crate) fn tet_elasticity<'a>(
+    materials: &ElementMaterials,
+    table: &'a ElasticityTable,
+    tet: usize,
+) -> Result<&'a SMatrix<f64, 6, 6>, MaterialLookupError> {
+    let (material, _) = tet_material(materials, tet)?;
+    table
+        .d
+        .get(material)
+        .ok_or(MaterialLookupError::MissingTableEntry {
+            tet,
+            material,
+            table: "elasticity table",
+            entries: table.d.len(),
+        })
 }
 
 #[cfg(test)]
@@ -424,8 +586,11 @@ mod tests {
         }
     }
 
+    /// M2-07: an orthotropic material without an orientation is supported —
+    /// its local axes coincide with the global axes — so the table builds
+    /// instead of erroring (the old M1-10 "unsupported" stub is gone).
     #[test]
-    fn elasticity_table_orthotropic_unsupported() {
+    fn elasticity_table_orthotropic_without_orientation_uses_global_axes() {
         let rec = MaterialRecord {
             model: Some(ElasticModel::Orthotropic),
             e1: Some(100.0e9),
@@ -446,13 +611,106 @@ mod tests {
             assignment_index: 0,
         };
         let materials = ElementMaterials::new(vec![ortho], vec![0]);
-        let err = ElasticityTable::new(&materials).expect_err("unsupported");
-        match err {
-            crate::StructuralError::Unsupported(msg) => {
-                assert_eq!(msg, "orthotropic materials: implemented in M2-06/M2-07");
+        let table = ElasticityTable::new(&materials).expect("orthotropic table builds");
+        let local = orthotropic_d(
+            materials.materials[0]
+                .material
+                .elastic
+                .as_ref()
+                .expect("elastic"),
+        )
+        .expect("valid orthotropic card");
+        for i in 0..6 {
+            for j in 0..6 {
+                assert!(
+                    (table.d[0][(i, j)] - local[(i, j)]).abs() <= 1.0e-9 * 100.0e9,
+                    "D[{i},{j}] mismatch"
+                );
             }
-            other => panic!("wrong error: {other:?}"),
         }
+    }
+
+    /// A valid named orthotropic card (matching the test material "CFRP").
+    fn cfrp_material() -> Material {
+        let rec = MaterialRecord {
+            model: Some(ElasticModel::Orthotropic),
+            e1: Some(100.0e9),
+            e2: Some(20.0e9),
+            e3: Some(10.0e9),
+            g12: Some(5.0e9),
+            g23: Some(3.0e9),
+            g13: Some(4.0e9),
+            nu12: Some(0.3),
+            nu23: Some(0.4),
+            nu13: Some(0.2),
+            ..MaterialRecord::default()
+        };
+        Material::from_record("CFRP", &rec).expect("valid orthotropic record")
+    }
+
+    /// W9-3: errors from `orthotropic_d` lose the material name; the two
+    /// resolved-material entry points must enrich `InvalidMaterial` with the
+    /// material name so users see `material 'CFRP'` instead of `material ''`.
+    #[test]
+    fn invalid_orthotropic_material_errors_name_the_material() {
+        let mut bad_modulus = cfrp_material();
+        bad_modulus.elastic = Some(Elastic::Orthotropic {
+            e1: -1.0,
+            e2: 20.0e9,
+            e3: 10.0e9,
+            g12: 5.0e9,
+            g23: 3.0e9,
+            g13: 4.0e9,
+            nu12: 0.3,
+            nu23: 0.4,
+            nu13: 0.2,
+        });
+        let resolved = ResolvedMaterial {
+            material: bad_modulus,
+            orientation: None,
+            source: MaterialSource::Inline,
+            assignment_index: 0,
+        };
+        let materials = ElementMaterials::new(vec![resolved], vec![0]);
+        let err = ElasticityTable::new(&materials).expect_err("negative modulus");
+        assert!(
+            matches!(
+                &err,
+                StructuralError::InvalidMaterial { material, .. } if material == "CFRP"
+            ),
+            "expected named InvalidMaterial, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("CFRP") && message.contains("e1 must be positive"),
+            "error must name material and reason: {message}"
+        );
+
+        let mut bad_poisson = cfrp_material();
+        bad_poisson.elastic = Some(Elastic::Orthotropic {
+            e1: 100.0e9,
+            e2: 20.0e9,
+            e3: 10.0e9,
+            g12: 5.0e9,
+            g23: 3.0e9,
+            g13: 4.0e9,
+            nu12: 0.5,
+            nu23: 0.4,
+            nu13: 0.2,
+        });
+        let err = d_of_material(&bad_poisson).expect_err("unsafe Poisson ratio");
+        assert!(
+            matches!(
+                &err,
+                StructuralError::InvalidMaterial { material, .. } if material == "CFRP"
+            ),
+            "expected named InvalidMaterial, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("CFRP") && message.contains("nu12"),
+            "error must name material and reason: {message}"
+        );
     }
 
     // --- M2-06: orthotropic elasticity & rotation ---------------------------

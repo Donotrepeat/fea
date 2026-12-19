@@ -1,0 +1,183 @@
+---
+source: crates/fema-report/src/html.rs
+expression: html
+---
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bracket — Structural static</title>
+  <style>
+    :root {
+      --ink: #1a1a1a; --muted: #5f6368; --line: #d4d8dd; --head: #eef2f7;
+      --pass-bg: #d9f0d9; --pass-ink: #176117; --fail-bg: #f8d7da; --fail-ink: #84202a;
+    }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto,
+                   "Helvetica Neue", Arial, sans-serif;
+      color: var(--ink); line-height: 1.45;
+      max-width: 60rem; margin: 0 auto; padding: 1.5rem;
+    }
+    h1 { font-size: 1.6rem; margin: 0 0 0.2rem; }
+    h2 { font-size: 1.15rem; margin: 1.8rem 0 0.4rem;
+         border-bottom: 1px solid var(--line); padding-bottom: 0.2rem; }
+    table { border-collapse: collapse; width: 100%; margin: 0.4rem 0 0.8rem;
+            font-size: 0.92rem; }
+    th, td { border: 1px solid var(--line); padding: 0.28rem 0.55rem;
+             text-align: left; vertical-align: top; }
+    thead th { background: var(--head); }
+    table.kv td:first-child, table.kv th:first-child { width: 32%; font-weight: 600; }
+    table.kv th { background: var(--head); }
+    .badge { display: inline-block; padding: 0.05rem 0.55rem; border-radius: 0.6rem;
+             font-size: 0.78rem; font-weight: 700; text-transform: uppercase; }
+    .badge.pass { background: var(--pass-bg); color: var(--pass-ink); }
+    .badge.fail { background: var(--fail-bg); color: var(--fail-ink); }
+    .verdict .badge { font-size: 0.95rem; padding: 0.15rem 0.9rem; }
+    .meta { color: var(--muted); font-size: 0.9rem; margin: 0.2rem 0; }
+    figure { margin: 1rem 0; page-break-inside: avoid; }
+    figure img { max-width: 100%; height: auto; border: 1px solid var(--line); }
+    figcaption { color: var(--muted); font-size: 0.85rem; margin-top: 0.25rem; }
+    ul.warnings { margin: 0.2rem 0 0.8rem; padding-left: 1.2rem;
+                  color: var(--muted); font-size: 0.9rem; }
+    .verdict { margin: 1.2rem 0; }
+    footer { margin-top: 2.5rem; padding-top: 0.5rem; color: var(--muted);
+             font-size: 0.8rem; border-top: 1px solid var(--line); }
+    code { font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+           font-size: 0.85em; }
+    @media print {
+      body { max-width: none; padding: 0; font-size: 10.5pt; }
+      h2 { page-break-after: avoid; }
+      table, figure, .verdict { page-break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+<header>
+  <h1>bracket — Structural static</h1>
+  <p class="meta">Case <strong>bracket</strong> &middot; Structural static
+     (<code>structural.static</code>)<br>
+     Generated 2026-01-01T00:00:00+00:00 &middot; fema v0.1.0 &middot;
+     Geometry bracket.step</p>
+</header>
+
+
+<section>
+  <h2>Mesh</h2>
+  <table class="kv">
+    <tbody>
+    
+      <tr><th>Nodes</th><td>12</td></tr>
+    
+      <tr><th>Elements</th><td>14</td></tr>
+    
+      <tr><th>Min element quality</th><td>0.6</td></tr>
+    
+      <tr><th>Average element quality</th><td>0.85</td></tr>
+    
+    </tbody>
+  </table>
+</section>
+
+
+
+
+
+<section>
+  <h2>Materials</h2>
+  <table>
+    <thead>
+      <tr><th>Name</th><th>Source</th><th>Groups</th><th>E</th><th>&nu;</th>
+          <th>Density</th><th>Yield</th><th>k</th></tr>
+    </thead>
+    <tbody>
+    
+      <tr><td>steel</td><td>inline</td><td>all</td>
+          <td>210 GPa</td><td>0.3</td>
+          <td>7850 kg&#x2f;m³</td><td>250 MPa</td>
+          <td>—</td></tr>
+    
+    </tbody>
+  </table>
+  
+    
+  
+</section>
+
+
+
+<section>
+  <h2>Boundary conditions</h2>
+  <table class="kv">
+    <tbody>
+    
+      <tr><th>Fixed support</th><td>mount_holes</td></tr>
+    
+    </tbody>
+  </table>
+</section>
+
+
+
+<section>
+  <h2>Loads</h2>
+  <table class="kv">
+    <tbody>
+    
+      <tr><th>Force</th><td>top_face: (0, 0, −500) N</td></tr>
+    
+    </tbody>
+  </table>
+</section>
+
+
+
+<section>
+  <h2>Key results</h2>
+  <table class="kv">
+    <tbody>
+    
+      <tr><th>Max displacement</th>
+          <td>0.01234 mm</td></tr>
+    
+      <tr><th>Min safety factor</th>
+          <td>3.125 <span class="badge pass">pass</span></td></tr>
+    
+    </tbody>
+  </table>
+</section>
+
+
+
+<p class="verdict">Overall strength check: <span class="badge pass">pass</span></p>
+
+
+
+<section>
+  <h2>Reaction forces and moments</h2>
+  <table>
+    <thead>
+      <tr><th>group</th><th>Fx [N]</th><th>Fy [N]</th><th>Fz [N]</th><th>Mx [N·m]</th><th>My [N·m]</th><th>Mz [N·m]</th></tr>
+    </thead>
+    <tbody>
+    
+      <tr><td>mount_holes</td><td>0</td><td>0</td><td>500</td><td>0</td><td>0</td><td>0</td></tr>
+    
+    </tbody>
+  </table>
+</section>
+
+
+
+<figure>
+  
+  <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGNpaGhgwAaYsIoOWgkAMm8Bk/yL2/MAAAAASUVORK5CYII=" alt="von Mises [Pa] — static">
+  <figcaption>von Mises [Pa] — static</figcaption>
+</figure>
+
+
+<footer>Generated by fema v0.1.0 &middot;
+  self-contained HTML report (images inline, no scripts, no external resources)</footer>
+</body>
+</html>

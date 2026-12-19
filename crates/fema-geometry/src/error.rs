@@ -1,14 +1,16 @@
-//! Geometry errors — tasks M1-21 / M1-22.
+//! Geometry errors — tasks M1-21 / M1-22 / M1-23.
 //!
-//! One `thiserror` error enum per crate (contracts §17). Variants follow the list
-//! in `docs/M1-structural-core.md` (M1-21). The `Tool(ToolError)`
-//! and `Process(ProcessError)` variants are added by M1-21 once
-//! `fema_core::tools::ToolError` and `fema_core::process::ProcessError` exist;
-//! this task (M1-22) only defines what it needs.
+//! One `thiserror` error enum per crate (contracts §17). Variants follow the
+//! list in `docs/M1-structural-core.md` (M1-21). The `Tool(ToolError)` and
+//! `Process(ProcessError)` variants wrap the `fema_core` equivalents
+//! (contracts §7).
 
 use std::path::PathBuf;
 
 use thiserror::Error;
+
+use fema_core::process::ProcessError;
+use fema_core::tools::ToolError;
 
 use crate::msh::MshError;
 
@@ -53,4 +55,30 @@ pub enum GeometryError {
     /// An MSH 4.1 file could not be parsed or written (contracts §8.1).
     #[error("msh: {0}")]
     Msh(#[from] MshError),
+    /// Gmsh reported an error (an `Error :` line in its output, a missing
+    /// output mesh, or no closed volume) even though it may have exited 0.
+    #[error("gmsh failed: {message}\nlast gmsh output:\n{log_tail}")]
+    Gmsh {
+        /// What went wrong (joined `Error :` lines, or a friendly summary).
+        message: String,
+        /// Last lines of the gmsh log, for the report / GUI display.
+        log_tail: String,
+    },
+    /// The gmsh executable is not installed / not configured (contracts §7).
+    #[error("gmsh tool error: {0}")]
+    Tool(#[from] ToolError),
+    /// The gmsh process could not be spawned, died by signal, was cancelled
+    /// or exited non-zero (contracts §7).
+    #[error("gmsh process error: {0}")]
+    Process(#[from] ProcessError),
+    /// A geometry model JSON file (`GeometryModel::save_json` /
+    /// `load_json`, contracts §8.2) could not be written or parsed.
+    #[error("geometry model json error for {path}: {source}")]
+    Json {
+        /// Path of the file being read or written.
+        path: PathBuf,
+        /// The underlying serde_json error.
+        #[source]
+        source: serde_json::Error,
+    },
 }

@@ -44,8 +44,14 @@ regex = "1"
 libm = "0.2"
 minijinja = "2"
 typst-as-lib = { version = "0.17", features = ["typst-kit-fonts", "typst-kit-embed-fonts"] }
+typst-layout = "0.15"
 typst-pdf = "0.15"
 png = "0.18"
+# Pin the flate2 backend so the `png` encoder output (and thus the html/pdf
+# report fixtures' PNG bytes and snapshots) is identical with and without the
+# `pdf` feature: the typst graph pulls in zlib-rs, the no-default-features
+# graph would otherwise fall back to miniz_oxide with different output.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 ctrlc = "3"
@@ -54,11 +60,15 @@ indicatif = "0.18"
 eframe = { version = "0.37", features = ["wgpu"] }
 egui = "0.37"
 egui_extras = "0.37"
-egui_plot = "0.37"
+# egui_plot's version numbering lags egui by one: egui_plot 0.38 depends on
+# egui 0.37 (verified against its Cargo metadata), matching our egui 0.37
+# via eframe 0.37.
+egui_plot = "0.38"
 glam = { version = "0.34", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 rfd = "0.17"
 crossbeam-channel = "0.5"
+pollster = "1"
 approx = "0.5"
 tempfile = "3"
 insta = "1"

@@ -1,0 +1,50 @@
+---
+source: crates/fema-gui/src/panels/bcs_loads.rs
+expression: "snapshot_toml(AnalysisKind::CfdCompressibleSteady)"
+---
+# FEMA case file (SI units)
+[case]
+name = "bcs_loads_fixture"
+analysis = "cfd.compressible.steady"
+
+[geometry]
+file = "untitled.step"
+
+[groups]
+body = { volumes = [1] }
+clamp = { faces = [1, 2] }
+tip = { faces = [3] }
+
+[[bc]]
+type = "velocity_inlet"
+group = "clamp"
+velocity = [0.0, 0.0, 0.0]
+
+[[bc]]
+type = "mass_flow_inlet"
+group = "clamp"
+mass_flow = 0.0
+
+[[bc]]
+type = "pressure_outlet"
+group = "clamp"
+pressure = 0.0
+
+[[bc]]
+type = "wall"
+group = "clamp"
+
+[[bc]]
+type = "slip"
+group = "clamp"
+
+[[bc]]
+type = "symmetry"
+group = "clamp"
+
+[[bc]]
+type = "far_field"
+group = "clamp"
+velocity = [0.0, 0.0, 0.0]
+pressure = 0.0
+temperature = 293.15

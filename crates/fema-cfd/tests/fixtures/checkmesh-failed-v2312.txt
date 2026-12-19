@@ -1,0 +1,56 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  v2312                                 |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+Build  : 8e238d7c1c on Linux
+Exec   : checkMesh
+Date   : Nov 17 2026
+Time   : 10:31:42
+Host   : localhost
+PID    : 4455
+
+Create time
+
+Create polyMesh for time = 0
+
+Time = 0
+Mesh stats
+    points:           1250
+    internal points:  0
+    faces:            3480
+    internal faces:   2620
+    cells:            940
+    faces per cell:   6.49
+    boundary patches: 4
+    point zones:      0
+    face zones:       0
+    cell zones:       0
+
+Overall domain bounding box (0 0 -0.05) (0.5 0.1 0.05)
+Volume: 0.0005 m^3
+Cell volume: 2.3e-11 to 5.1e-07
+Face area: 1.1e-09 to 2.5e-05
+
+Checking geometry...
+    Overall domain bounding box (0 0 -0.05) (0.5 0.1 0.05)
+    Mesh has 3 geometrical (non-empty/wedge) directions (1 1 1)
+    Mesh has 3 solution (non-empty) directions (1 1 1)
+    Boundary openness (-1.4e-15 9.2e-16 3.7e-16) OK.
+    Max cell openness = 4.4e-16 OK.
+    Max aspect ratio = 4.31e+04 <-- WARNING: Max aspect ratio is 4.31e+04.  Possible causes: tiny cells or boundary layer growth.
+    Minimum face area = 1.1e-09. Maximum face area = 2.5e-05.  Face area magnitudes OK.
+    Min volume = 2.3e-11. Max volume = 5.1e-07.  Total volume = 0.0005.  Cell volumes OK.
+    Mesh non-orthogonality Max: 87.2 average: 12.4
+    Non-orthogonality check OK.
+      *Above 70 : 8
+    Face pyramids OK, max pyramidal quality = 0.72
+    Max skewness = 4.1201 <-- WARNING: Max skewness is 4.1201.  Possible causes: bad cell shapes.
+    Mesh geometry OK.
+    Coupled point location match (average 0) OK.
+
+Failed 2 mesh checks.
+
+End

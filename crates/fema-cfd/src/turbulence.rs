@@ -23,7 +23,10 @@
 //! [`inlet_turbulence_checked`] applies the defaults for absent/zero inputs;
 //! callers pass concrete values there until CfdPlan (M5-05) is wired in.
 
+use fema_core::case::TurbulenceModel;
 use tracing::warn;
+
+use crate::foam_dict::FoamDict;
 
 /// k–ε / k–ω model constant C_μ (standard value used by OpenFOAM).
 pub const C_MU: f64 = 0.09;
@@ -200,9 +203,80 @@ pub fn inlet_turbulence_checked(
     (turb, warnings)
 }
 
+// ---------------------------------------------------------------------------
+// `constant/turbulenceProperties` dictionary (task M5-07)
+// ---------------------------------------------------------------------------
+//
+// RESOLVED OpenFOAM ESI/OpenCFD v2312 names (the task text was deliberately
+// confused about them; verified against the v2312 source, the OpenCFD mirror
+// at gitlab.com/openfoam/core/openfoam, tag `OpenFOAM-v2312`):
+//
+// * The turbulence dictionary is **`constant/turbulenceProperties`** for both
+//   the incompressible (simpleFoam/pimpleFoam) and the compressible
+//   (rhoSimpleFoam/rhoPimpleFoam) solvers — see
+//   `tutorials/incompressible/simpleFoam/motorBike/constant/turbulenceProperties`
+//   and
+//   `tutorials/compressible/rhoSimpleFoam/aerofoilNACA0012/constant/turbulenceProperties`.
+//   (The `momentumTransport` filename from the task text is OpenFOAM
+//   *Foundation* (openfoam.org v10+) naming, not ESI v2312.)
+// * The model is selected with the keyword **`RASModel`** inside the `RAS`
+//   sub-dictionary (ESI v2312; the Foundation's `model` keyword does not
+//   apply here).
+// * RAS model names registered in `src/TurbulenceModels/incompressible/
+//   turbulentTransportModels/turbulentTransportModels.C` (v2312):
+//   `kEpsilon`, `RNGkEpsilon`, **`realizableKE`**, `kOmegaSST`,
+//   `kOmegaSSTLM`, `kOmegaSSTSAS`, `SpalartAllmaras`, `LaunderSharmaKE`,
+//   `kEpsilonPhitF`, ... — the realizable k–ε model is therefore
+//   **`realizableKE`** (recorded here and in the fixture snapshots;
+//   `kRealizable`/`kEpsilonRealizable` do not exist).
+
+/// The ESI/OpenCFD v2312 RAS model name for a case turbulence model, or
+/// [`None`] for [`TurbulenceModel::Laminar`] (laminar flow is selected via
+/// `simulationType laminar`, not through a RAS model).
+///
+/// The names are the ones registered in the v2312 source tree
+/// (`src/TurbulenceModels/incompressible/turbulentTransportModels/
+/// turbulentTransportModels.C`, `makeRASModel(...)` entries) — see the
+/// module-level note above for the full verification trail.
+#[must_use]
+pub fn ras_model_name(model: TurbulenceModel) -> Option<&'static str> {
+    match model {
+        TurbulenceModel::Laminar => None,
+        TurbulenceModel::KEpsilon => Some("kEpsilon"),
+        TurbulenceModel::RealizableKE => Some("realizableKE"),
+        TurbulenceModel::KOmegaSst => Some("kOmegaSST"),
+    }
+}
+
+/// Builds the `constant/turbulenceProperties` dictionary body (ESI/OpenCFD
+/// v2312; see the module-level note above for the resolved names):
+///
+/// * [`TurbulenceModel::Laminar`] → `simulationType laminar;`
+/// * any RAS model → `simulationType RAS;` plus the `RAS` sub-dictionary
+///   with `RASModel <name>; turbulence on; printCoeffs on;`
+///
+/// The body is meant to be wrapped by
+/// [`foam_file_checked`](crate::foam_dict::foam_file_checked) under
+/// `constant/turbulenceProperties`.
+#[must_use]
+pub fn turbulence_properties_dict(model: TurbulenceModel) -> FoamDict {
+    let mut dict = FoamDict::new();
+    if let Some(name) = ras_model_name(model) {
+        dict.set("simulationType", "RAS");
+        dict.sub("RAS")
+            .set("RASModel", name)
+            .set("turbulence", true)
+            .set("printCoeffs", true);
+    } else {
+        dict.set("simulationType", "laminar");
+    }
+    dict
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::foam_dict::FoamValue;
     use approx::assert_relative_eq;
 
     /// Hand-computed reference values for U = 10, I = 0.05, ℓ = 0.1.
@@ -322,5 +396,91 @@ mod tests {
             !warnings.iter().any(|w| w.contains("ν_t/ν")),
             "no viscosity-ratio warning for an invalid u_ref: {warnings:?}"
         );
+    }
+
+    // --- constant/turbulenceProperties (task M5-07) -------------------------
+
+    /// The scalar value behind a dictionary entry (test helper).
+    fn scalar<'a>(dict: &'a FoamDict, key: &str) -> &'a str {
+        match &dict.entries.iter().find(|(name, _)| name == key) {
+            Some((_, FoamValue::Word(word))) => word,
+            other => panic!("{key} must be a word, got {other:?}"),
+        }
+    }
+
+    /// The `RAS` sub-dictionary of the dictionary (test helper).
+    fn ras(dict: &FoamDict) -> &FoamDict {
+        match &dict.entries.iter().find(|(name, _)| name == "RAS") {
+            Some((_, FoamValue::Dict(ras))) => ras,
+            other => panic!("RAS must be a sub-dictionary, got {other:?}"),
+        }
+    }
+
+    /// RESOLVED names (task M5-07): the registered v2312 model names —
+    /// realizable k-ε is `realizableKE`, NOT `kRealizable`/`kEpsilonRealizable`
+    /// (verified in `turbulentTransportModels.C`, see the module docs).
+    #[test]
+    fn ras_model_names_are_the_v2312_registered_names() {
+        assert_eq!(ras_model_name(TurbulenceModel::KEpsilon), Some("kEpsilon"));
+        assert_eq!(
+            ras_model_name(TurbulenceModel::RealizableKE),
+            Some("realizableKE")
+        );
+        assert_eq!(
+            ras_model_name(TurbulenceModel::KOmegaSst),
+            Some("kOmegaSST")
+        );
+        assert_eq!(ras_model_name(TurbulenceModel::Laminar), None);
+    }
+
+    #[test]
+    fn laminar_uses_the_simulation_type_only() {
+        let dict = turbulence_properties_dict(TurbulenceModel::Laminar);
+
+        assert_eq!(dict.entries.len(), 1);
+        assert_eq!(scalar(&dict, "simulationType"), "laminar");
+        assert!(
+            !dict.entries.iter().any(|(name, _)| name == "RAS"),
+            "laminar has no RAS sub-dictionary"
+        );
+    }
+
+    #[test]
+    fn ras_selection_uses_the_rasmodel_keyword() {
+        let dict = turbulence_properties_dict(TurbulenceModel::RealizableKE);
+
+        assert_eq!(scalar(&dict, "simulationType"), "RAS");
+        assert_eq!(scalar(ras(&dict), "RASModel"), "realizableKE");
+        assert_eq!(
+            ras(&dict)
+                .entries
+                .iter()
+                .find(|(name, _)| name == "turbulence")
+                .map(|(_, value)| value.clone()),
+            Some(FoamValue::Bool(true))
+        );
+        assert_eq!(
+            ras(&dict)
+                .entries
+                .iter()
+                .find(|(name, _)| name == "printCoeffs")
+                .map(|(_, value)| value.clone()),
+            Some(FoamValue::Bool(true))
+        );
+    }
+
+    /// The realizable k-ε fixture: the resolved model name is recorded in the
+    /// snapshot (the grep-the-source rule of task M5-07).
+    #[test]
+    fn realizable_ke_turbulence_properties_snapshot() {
+        let dict = turbulence_properties_dict(TurbulenceModel::RealizableKE);
+        let file = crate::foam_dict::foam_file_checked(
+            "dictionary",
+            "turbulenceProperties",
+            Some("constant"),
+            &dict,
+        )
+        .expect("the turbulenceProperties fixture must be valid");
+        insta::assert_snapshot!(file);
     }
 }

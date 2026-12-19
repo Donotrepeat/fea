@@ -1,0 +1,9 @@
+# Broken fixture user material file for the `fema materials` tests
+# (task M2-11): `youngs_modulus` is a string where a number is expected, so
+# the TOML parse error must carry the file path and the span (line 8).
+
+[[material]]
+name = "Broken"
+model = "isotropic"
+youngs_modulus = "not a number"
+poisson_ratio = 0.3

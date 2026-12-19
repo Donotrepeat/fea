@@ -1,0 +1,163 @@
+---
+source: crates/fema-cfd/src/snappy.rs
+expression: file
+---
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  v2312                                 |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      snappyHexMeshDict;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+castellatedMesh true;
+snap true;
+addLayers true;
+geometry
+{
+    geometry.stl
+    {
+        type triSurfaceMesh;
+        file "geometry.stl";
+        regions
+        {
+            body
+            {
+                name body;
+            }
+            spoiler
+            {
+                name spoiler;
+            }
+            part
+            {
+                name part;
+            }
+        }
+    }
+    refineBox1
+    {
+        type searchableBox;
+        min (0.2 0.2 0.2);
+        max (0.8 0.8 0.8);
+    }
+}
+castellatedMeshControls
+{
+    maxLocalCells 100000;
+    maxGlobalCells 2000000;
+    minRefinementCells 0;
+    maxLoadUnbalance 0.1;
+    nCellsBetweenLevels 3;
+    features ((geometry.eMesh 2));
+    refinementSurfaces
+    {
+        geometry.stl
+        {
+            level (1 1);
+            regions
+            {
+                body
+                {
+                    level (1 2);
+                }
+                spoiler
+                {
+                    level (1 2);
+                }
+                part
+                {
+                    level (1 1);
+                }
+            }
+        }
+    }
+    refinementRegions
+    {
+        refineBox1
+        {
+            mode inside;
+            levels ((1e15 3));
+        }
+    }
+    resolveFeatureAngle 30.0;
+    locationInMesh (2.5 1.25 1.25);
+    allowFreeStandingZoneFaces false;
+}
+snapControls
+{
+    nSmoothPatch 3;
+    tolerance 2.0;
+    nSolveIter 30;
+    nRelaxIter 5;
+    nFeatureSnapIter 15;
+    implicitFeatureSnap false;
+    explicitFeatureSnap true;
+    multiRegionFeatureSnap false;
+}
+addLayersControls
+{
+    relativeSizes true;
+    finalLayerThickness 0.5;
+    expansionRatio 1.2;
+    minThickness 0.25;
+    layers
+    {
+        body
+        {
+            nSurfaceLayers 3;
+        }
+        spoiler
+        {
+            nSurfaceLayers 3;
+        }
+        part
+        {
+            nSurfaceLayers 3;
+        }
+    }
+    nGrow 0;
+    featureAngle 60.0;
+    slipFeatureAngle 30.0;
+    nRelaxIter 5;
+    nSmoothSurfaceNormals 1;
+    nSmoothNormals 3;
+    nSmoothThickness 10;
+    maxFaceThicknessRatio 0.5;
+    maxThicknessToMedialRatio 0.3;
+    minMedianAxisAngle 90.0;
+    nBufferCellsNoExtrude 0;
+    nLayerIter 50;
+}
+meshQualityControls
+{
+    maxNonOrtho 65.0;
+    maxBoundarySkewness 20.0;
+    maxInternalSkewness 4.0;
+    maxConcave 80.0;
+    minVol 1.0e-13;
+    minTetQuality 1.0e-15;
+    minArea -1.0;
+    minTwist 0.02;
+    minDeterminant 0.001;
+    minFaceWeight 0.05;
+    minVolRatio 0.01;
+    minTriangleTwist -1.0;
+    nSmoothScale 4;
+    errorDecay 0.95;
+    nSolveIter 100;
+    nRelaxIter 5;
+}
+debug 0;
+mergeTolerance 5.0e-07;
+
+// ************************************************************************* //

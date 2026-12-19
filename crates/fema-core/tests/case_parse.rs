@@ -86,7 +86,7 @@ fn thermal_fixture_parses() {
     );
     assert!(
         matches!(&case.bcs[1], BcSpec::Radiation { group, emissivity, ambient }
-            if group == "fins" && *emissivity == Some(0.85) && *ambient == 293.15)
+            if group == "fins_rad" && *emissivity == Some(0.85) && *ambient == 293.15)
     );
 
     assert!(
@@ -173,6 +173,7 @@ fn modal_modes_default_to_6() {
             modes: 6,
             shift_hz: None,
             tolerance: 1.0e-8,
+            free_free: false,
         }
     );
 }

@@ -8,6 +8,16 @@
 //!
 //! Target: OpenFOAM ESI/OpenCFD ≥ v2312 (recommended), ≥ v2206 (hard
 //! minimum); see [`check_version`].
+//!
+//! # CI / container runner notes (decision D10)
+//!
+//! CI runs OpenFOAM in the pinned `opencfd/openfoam-default:<tag>` container
+//! configured in `.github/workflows/ci.yml` (the authoritative source for the
+//! container env — `FEMA_OPENFOAM_BASHRC`, root OpenMPI flags and the
+//! `blockMesh -help` probe). `bash_with_env` sources the bashrc through a
+//! non-errexit `bash -c` because its config helpers return 1 internally; root
+//! container mpirun needs the OpenMPI root env flags the workflow sets. The
+//! M5-20/M5-21 benchmarks run serially (`processes = 1`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,6 +75,24 @@ pub fn run_cmd(
 ) -> Result<ProcessOutput, ProcessError> {
     let spec = bash_with_env(&env.bashrc, cmd, cwd);
     run_streaming(&spec, ctx, &mut |_, _| {})
+}
+
+/// Like [`run_cmd`], but also hands every output line to `on_line` as it
+/// arrives (task M5-15: the solver's live residual parser consumes these).
+/// Progress events are still forwarded to `ctx` as in [`run_cmd`].
+///
+/// # Errors
+/// [`ProcessError`] from `fema_core::process::run_streaming`: spawn failure,
+/// non-zero exit (with a tail of the output), or cancellation.
+pub fn run_cmd_lines(
+    env: &OpenfoamEnv,
+    cwd: &Path,
+    cmd: &str,
+    ctx: &RunContext,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<ProcessOutput, ProcessError> {
+    let spec = bash_with_env(&env.bashrc, cmd, cwd);
+    run_streaming(&spec, ctx, &mut |_, line| on_line(line))
 }
 
 /// Returns the OpenFOAM version of `env`, e.g. `"v2312"`.
@@ -484,20 +512,15 @@ mod tests {
     }
 
     /// Real-OpenFOAM smoke test, only run with `--features test-openfoam`.
-    ///
-    /// NOTE: `fema_testkit::require_tool` (M0-14) is not implemented yet, so
-    /// the test gates on `ToolPaths::detect()` directly; once M0-14 lands,
-    /// switch to `fema_testkit::require_tool(Tool::OpenFoam)`.
     #[test]
     #[cfg_attr(
         not(feature = "test-openfoam"),
         ignore = "requires openfoam: enable feature test-openfoam"
     )]
     fn real_openfoam_discovery_blockmesh_and_version() {
-        let env = match discover(&ToolPaths::detect()) {
-            Ok(env) => env,
-            Err(err) => panic!("test-openfoam enabled but no OpenFOAM found: {err}"),
-        };
+        let _ = fema_testkit::require_tool(fema_core::Tool::OpenFoam);
+        let env = discover(&ToolPaths::detect())
+            .expect("OpenFOAM must be discoverable after require_tool succeeded");
         let ctx = ctx();
 
         // blockMesh -help exits 0 and prints a usage banner (contracts §7).

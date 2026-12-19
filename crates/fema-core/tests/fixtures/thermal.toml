@@ -15,7 +15,7 @@ h = 15.0
 ambient = 293.15
 [[bc]]
 type = "radiation"
-group = "fins"
+group = "fins_rad"
 emissivity = 0.85
 ambient = 293.15
 [[load]]

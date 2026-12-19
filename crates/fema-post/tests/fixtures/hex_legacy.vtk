@@ -1,0 +1,29 @@
+# vtk DataFile Version 2.0
+hex fixture with deliberately ragged whitespace (task M5-13)
+ASCII
+DATASET UNSTRUCTURED_GRID
+
+POINTS 8 float
+  0 0 0   1 0 0
+  0 1 0   1 1 0
+  0 0 1   1 0 1
+  0 1 1   1 1 1
+
+CELLS 1 9
+8  0 1 2 3 4 5 6 7
+CELL_TYPES 1
+	12
+
+POINT_DATA 8
+SCALARS p double
+LOOKUP_TABLE default
+0 1 2 3
+4 5 6 7
+VECTORS U double
+0 0 1  0 0 1
+0 0 1  0 0 1
+0 0 1  0 0 1
+0 0 1  0 0 1
+CELL_DATA 1
+SCALARS pressure double 1
+1.25e2

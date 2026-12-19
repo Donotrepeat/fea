@@ -1,0 +1,23 @@
+# Fixture user material file for the `fema materials` tests (task M2-11).
+# Used via `fema --config <tests/fixtures/materials-user> materials ...`,
+# which makes fema read this directory's fema/materials.toml on top of the
+# built-ins: it overrides the built-in Steel and adds one custom material.
+
+[[material]]
+name = "Steel"
+description = "Override of the built-in Steel"
+model = "isotropic"
+density = 8000.0
+youngs_modulus = 111e9
+poisson_ratio = 0.31
+yield_strength = 300e6
+conductivity = 40.0
+specific_heat = 420.0
+emissivity = 0.25
+
+[[material]]
+name = "MysteryGoo"
+description = "Fixture-only user material"
+model = "isotropic"
+youngs_modulus = 1e6
+poisson_ratio = 0.49

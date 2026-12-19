@@ -20,8 +20,10 @@ tracing.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
-tempfile.workspace = true
+fema-testkit.workspace = true
 insta.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 
 [features]
 test-openfoam = []

@@ -21,6 +21,7 @@
 //! 10. CFD-specific rules
 //! 11. `[solver]` bounds
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
@@ -461,6 +462,22 @@ impl Validator<'_, '_> {
             );
         }
 
+        if self.analysis() == AnalysisKind::StructuralModal
+            && let Some(modal) = &self.case.modal
+        {
+            if modal.modes == 0 {
+                self.error("modal.modes", "modes = 0 must be >= 1");
+            }
+            if let Some(shift_hz) = modal.shift_hz
+                && !is_positive(shift_hz)
+            {
+                self.error(
+                    "modal.shift_hz",
+                    format!("shift_hz = {shift_hz} must be > 0"),
+                );
+            }
+        }
+
         match self.analysis() {
             AnalysisKind::StructuralStatic if self.case.loads.is_empty() => {
                 self.warning(
@@ -568,6 +585,69 @@ impl Validator<'_, '_> {
                 }
                 _ => {}
             }
+        }
+
+        self.validate_thermal_bc_overlap();
+    }
+
+    /// A boundary face may carry only one thermal BC (contracts §5/§11 and
+    /// task M3-09: "A group with BOTH a fixed-T and a convection BC on the
+    /// same face is a user error"): overlapping face groups are reported at
+    /// the later `bc[i].group` with the earlier entry named. Groups that
+    /// resolve to volumes/edges/vertices only (no `faces`) are skipped here;
+    /// mesh-level overlaps are caught by the thermal first-applicable rule.
+    fn validate_thermal_bc_overlap(&mut self) {
+        // (case BC index, group name, face tags selected by that group).
+        let mut previous: Vec<(usize, String, BTreeSet<EntityTag>)> = Vec::new();
+        for (i, bc) in self.case.bcs.iter().enumerate() {
+            let group = match bc {
+                BcSpec::Temperature { group, .. }
+                | BcSpec::HeatFlux { group, .. }
+                | BcSpec::Convection { group, .. }
+                | BcSpec::Radiation { group, .. } => group.clone(),
+                _ => continue,
+            };
+            if !self.is_known_group(&group) || group == ALL_GROUP {
+                continue;
+            }
+            let Some(def) = self.group(&group) else {
+                continue;
+            };
+            if def.faces.is_empty() {
+                continue;
+            }
+            let faces: BTreeSet<EntityTag> = def.faces.iter().copied().collect();
+
+            let mut overlaps: Vec<String> = Vec::new();
+            for (j, prev_group, prev_faces) in &previous {
+                let shared: Vec<EntityTag> = faces
+                    .iter()
+                    .copied()
+                    .filter(|tag| prev_faces.contains(tag))
+                    .collect();
+                if !shared.is_empty() {
+                    let tags = shared
+                        .iter()
+                        .map(|tag| tag.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    overlaps.push(format!(
+                        "bc[{j}].group '{prev_group}' on face tag(s) {tags}"
+                    ));
+                }
+            }
+            if !overlaps.is_empty() {
+                self.error(
+                    format!("bc[{i}].group"),
+                    format!(
+                        "thermal BC group '{group}' overlaps {}; each face may \
+                         carry at most one temperature, heat_flux, convection or \
+                         radiation BC (the first applicable BC in case order wins)",
+                        overlaps.join("; ")
+                    ),
+                );
+            }
+            previous.push((i, group, faces));
         }
     }
 

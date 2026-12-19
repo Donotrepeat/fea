@@ -179,9 +179,11 @@ pub fn run_streaming(
         cwd = ?spec.cwd,
         "spawning process"
     );
-    let mut child = command.spawn().map_err(|source| ProcessError::Spawn {
-        program: spec.program.to_string_lossy().into_owned(),
-        source,
+    let mut child = retry_on_executable_file_busy(|| command.spawn()).map_err(|source| {
+        ProcessError::Spawn {
+            program: spec.program.to_string_lossy().into_owned(),
+            source,
+        }
     })?;
     let pgid = child.id();
 
@@ -337,6 +339,43 @@ pub fn run_streaming(
     })
 }
 
+/// Retries `op` while it fails with `ExecutableFileBusy`.
+///
+/// Why: a concurrent `Command::spawn` copies the whole fd table of the
+/// forking process between `clone` and the child's `execve`. When another
+/// thread is inside `std::fs::write` on a freshly written executable (the
+/// test stub scripts), its transient write fd can be inherited by the
+/// forking child, and the first thread's `execve` then fails with
+/// `ETXTBSY` ("Text file busy"). This is the fd-inheritance race tracked
+/// upstream as rust-lang/rust#114554 (still open). The race window is
+/// microscopic, so a few short backoffs are enough; any other error
+/// propagates immediately.
+fn retry_on_executable_file_busy<T>(
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const BUSY_RETRIES: [u64; 4] = [2, 4, 8, 16];
+    match op() {
+        Ok(ok) => Ok(ok),
+        Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+            let mut err = err;
+            for backoff in BUSY_RETRIES {
+                tracing::debug!(
+                    backoff_ms = backoff,
+                    "spawn failed with `Text file busy` (fd-inheritance race, \
+                     rust-lang/rust#114554); retrying"
+                );
+                std::thread::sleep(Duration::from_millis(backoff));
+                match op() {
+                    Ok(ok) => return Ok(ok),
+                    Err(retry_err) => err = retry_err,
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Spawns a background reader thread pumping `rdr` lines into `tx`.
 fn spawn_reader(
     rdr: impl Read + Send + 'static,
@@ -448,5 +487,65 @@ mod tests {
         );
         assert_eq!(spec.cwd.as_deref(), Some(Path::new("/run")));
         assert_eq!(spec.source_label, "simpleFoam");
+    }
+
+    fn busy_err() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy)
+    }
+
+    #[test]
+    fn retry_helper_succeeds_immediately_without_retries() {
+        let mut calls = 0;
+        let result = retry_on_executable_file_busy(|| {
+            calls += 1;
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 1, "a clean spawn must not be retried");
+    }
+
+    #[test]
+    fn retry_helper_recovers_after_n_busy_failures() {
+        // Fails `BUSY_RETRIES.len()` times, then succeeds on the last
+        // allowed retry — exercises the entire 2/4/8/16 ms backoff.
+        let busy_budget = 4;
+        let mut calls = 0;
+        let result = retry_on_executable_file_busy(|| {
+            calls += 1;
+            if calls <= busy_budget {
+                Err(busy_err())
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result.expect("must recover"), 5);
+        assert_eq!(
+            calls, 5,
+            "first attempt + 4 retries (2/4/8/16 ms) before success"
+        );
+    }
+
+    #[test]
+    fn retry_helper_gives_up_after_all_busy_retries() {
+        let mut calls = 0;
+        let result: Result<(), std::io::Error> = retry_on_executable_file_busy(|| {
+            calls += 1;
+            Err(busy_err())
+        });
+        let err = result.expect_err("persistent busy must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(calls, 5, "first attempt + 4 retries, then give up");
+    }
+
+    #[test]
+    fn retry_helper_propagates_other_errors_immediately() {
+        let mut calls = 0;
+        let result: Result<(), std::io::Error> = retry_on_executable_file_busy(|| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        let err = result.expect_err("non-busy errors must not be retried");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1, "other error kinds propagate on the first call");
     }
 }

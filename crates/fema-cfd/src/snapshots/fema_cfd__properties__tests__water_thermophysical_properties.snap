@@ -1,0 +1,50 @@
+---
+source: crates/fema-cfd/src/properties.rs
+expression: "rendered(&dicts[0].0, &dicts[0].1)"
+---
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  v2312                                 |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "constant";
+    object      thermophysicalProperties;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+thermoType
+{
+    type hePsiThermo;
+    mixture pureMixture;
+    transport const;
+    thermo hConst;
+    equationOfState perfectGas;
+    specie specie;
+    energy sensibleEnthalpy;
+}
+mixture
+{
+    specie
+    {
+        molWeight 18.0161703531961;
+    }
+    thermodynamics
+    {
+        Cp 4182.0;
+        Hf 0.0;
+    }
+    transport
+    {
+        mu 9.98e-04;
+        Pr 7.0;
+    }
+}
+
+// ************************************************************************* //

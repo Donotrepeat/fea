@@ -103,11 +103,12 @@ flowchart BT
   report[fema-report] --> core & post & mesh
   pipeline[fema-pipeline] --> core & geometry & mesh & structural & thermal & cfd & post & report
   gui[fema-gui] --> pipeline & post & geometry & core
-  cli[fema-cli] --> pipeline & core & gui
+  cli[fema-cli] --> pipeline & core & gui & post
   testkit[fema-testkit] --> core
   validation[fema-validation] --> testkit & structural & thermal & cfd & pipeline
 ```
-(`fema-cli → fema-gui` is behind the default cargo feature `gui`.)
+(`fema-cli → fema-gui` is behind the default cargo feature `gui`; `fema-cli → fema-post`
+is for CLI summary/quality-report printing of `Summary`/`MeshQualityReport`.)
 
 ### Recommended external crates (pin these in `[workspace.dependencies]`)
 
@@ -168,7 +169,9 @@ flowchart BT
   `warn!` for user-relevant problems). No `println!` in libraries. User-visible progress
   goes through `RunContext` (contracts §6), not tracing.
 - Binaries set up `tracing_subscriber` with env filter `FEMA_LOG` (default `info`). The
-  pipeline adds a file layer writing `<results>/logs/fema.log`.
+  pipeline adds a file layer writing `<results>/logs/fema.log`. Exception: `fema-cli`
+  deliberately defaults to `warn` — its `ConsolePrinter` already prints stage milestones,
+  so `info` would duplicate every line.
 
 **Numerics & units**
 - SI everywhere (m, kg, s, N, Pa, K, W). `f64` for all physics; `f32` only in GUI rendering.
@@ -227,7 +230,7 @@ flowchart BT
 | D6 | **Report images** | A **CPU software rasterizer** in `fema-report` renders result images with the same colormaps and camera conventions as the GUI. It's deterministic and works headless, so CLI and CI get images. The GUI can also export viewport captures (M4-25). This is our reading of "images rendered from the viewport". |
 | D7 | **Extra crates** | `fema-pipeline` (orchestration shared by CLI and GUI; it avoids a CLI↔GUI dependency cycle because `fema gui` links the GUI). `fema-testkit` and `fema-validation` (dev/test only, `publish = false`). |
 | D8 | **Pre-meshed input** | `[geometry] file = "x.msh"` (Gmsh MSH 4.1 with Tet10) skips Gmsh. This allows end-to-end tests without Gmsh, and users can bring their own meshes. |
-| D9 | **Remote loads** | RBE3/distributing becomes an equivalent *linear traction* `t(x) = F/A + (J⁻¹M_c)×(x−c)`, integrated with Tri6 shape functions. It reproduces F and M exactly and stays consistent with Tri6 (corner loads are zero). RBE2/rigid uses master–slave elimination inside the `DofMap` (`Linear` DOFs plus 6 virtual DOFs), so K stays SPD and Cholesky still works. No Lagrange multipliers, no penalty. |
+| D9 | **Remote loads** | RBE3/distributing becomes an equivalent *linear traction*, integrated with Tri6 shape functions. **Form (corrected wave 8):** with patch area `A`, centroid `s`, polar tensor `J` about `s` (surface metric), and `M = M_c + (c−s)×F`, the traction is `t(x) = F/A + (J⁻¹M)×(x−s)`. This reproduces `∫t dA = F` and `∫(x−c)×t dA = M_c` **exactly for every remote point c**; the originally sketched `t = F/A + (J_c⁻¹M_c)×(x−c)` does not equilibrate the force when `c ≠ s` — see `fema-structural::rbe3` module docs (authoritative). Corner loads are zero under Tri6. RBE2/rigid uses master–slave elimination inside the `DofMap` (`Linear` DOFs plus 6 virtual DOFs), so K stays SPD and Cholesky still works. No Lagrange multipliers, no penalty. |
 | D10 | **OpenFOAM flavour** | Target **ESI/OpenCFD openfoam.com v2312+**. The spec names `simpleFoam/pimpleFoam/rhoSimpleFoam/rhoPimpleFoam` and `foamToVTK -legacy`, and Foundation v11+ replaced those with `foamRun`. The environment comes from sourcing `etc/bashrc` (path auto-detected or configured). Foundation versions are out of scope for v1. |
 | D11 | **CFD geometry limits** | Internal flow needs a *closed* cavity: inlets and outlets must be modelled as faces of the part. External flow must point along a principal axis (±x/±y/±z) in v1. Validation errors explain both. Snappy runs serially in v1; only the solver runs in parallel. |
 | D12 | **STL units** | STL has no units, so there's an optional `[geometry] stl_scale` (e.g. 0.001 for mm). Everything is still SI internally. STEP gets converted to metres by Gmsh/OCC. |

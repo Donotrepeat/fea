@@ -1,0 +1,11 @@
+---
+source: crates/fema-thermal/src/results.rs
+expression: pvd
+---
+<?xml version="1.0"?>
+<VTKFile type="Collection" version="0.1">
+  <Collection>
+    <DataSet timestep="0" group="" part="0" file="thermal_000000.vtu"/>
+    <DataSet timestep="10" group="" part="0" file="thermal_000001.vtu"/>
+  </Collection>
+</VTKFile>

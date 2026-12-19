@@ -1,0 +1,47 @@
+---
+source: crates/fema-gui/src/panels/bcs_loads.rs
+expression: "snapshot_toml(AnalysisKind::ThermalTransient)"
+---
+# FEMA case file (SI units)
+[case]
+name = "bcs_loads_fixture"
+analysis = "thermal.transient"
+
+[geometry]
+file = "untitled.step"
+
+[groups]
+body = { volumes = [1] }
+clamp = { faces = [1, 2] }
+tip = { faces = [3] }
+
+[[bc]]
+type = "temperature"
+group = "clamp"
+value = 293.15
+
+[[bc]]
+type = "heat_flux"
+group = "clamp"
+flux = 0.0
+
+[[bc]]
+type = "convection"
+group = "clamp"
+h = 10.0
+ambient = 293.15
+
+[[bc]]
+type = "radiation"
+group = "clamp"
+ambient = 293.15
+
+[[load]]
+type = "volume_heat"
+group = "body"
+power_density = 0.0
+
+[[load]]
+type = "surface_heat"
+group = "clamp"
+power = 0.0

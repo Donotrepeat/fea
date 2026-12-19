@@ -11,7 +11,11 @@ use glam::{Mat4, Vec2, Vec3, camera};
 
 const MIN_DISTANCE: f32 = 1.0e-4;
 const ORBIT_RADIANS_PER_PIXEL: f32 = 0.01;
-const MAX_ELEVATION: f32 = 89.9_f32.to_radians();
+
+/// Largest allowed elevation, just under the +Z pole so the turntable up
+/// vector stays defined (±89.9°). Shared with the view cube (task M4-06),
+/// whose canonical top/bottom views must respect the same clamp.
+pub const MAX_ELEVATION: f32 = 89.9_f32.to_radians();
 const FIT_MARGIN: f32 = 1.1;
 /// View directions whose horizontal component falls below this are treated as
 /// looking straight up or down, where `forward × Z` is degenerate.

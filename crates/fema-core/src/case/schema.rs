@@ -630,6 +630,10 @@ pub struct ModalSpec {
     /// Eigen residual tolerance, default 1e-8.
     #[serde(default = "default_eig_tol")]
     pub tolerance: f64,
+    /// Free-free modal analysis: build the model without supports (additive
+    /// schema extension, task M2-03; omitted from TOML when false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub free_free: bool,
 }
 
 /// `[time]` table: transient time-stepping options.
@@ -743,6 +747,10 @@ fn default_order() -> u8 {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_modes() -> usize {

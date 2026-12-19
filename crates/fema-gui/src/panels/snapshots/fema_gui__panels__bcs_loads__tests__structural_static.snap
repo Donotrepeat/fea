@@ -1,0 +1,47 @@
+---
+source: crates/fema-gui/src/panels/bcs_loads.rs
+expression: "snapshot_toml(AnalysisKind::StructuralStatic)"
+---
+# FEMA case file (SI units)
+[case]
+name = "bcs_loads_fixture"
+analysis = "structural.static"
+
+[geometry]
+file = "untitled.step"
+
+[groups]
+body = { volumes = [1] }
+clamp = { faces = [1, 2] }
+tip = { faces = [3] }
+
+[[bc]]
+type = "fixed"
+group = "clamp"
+
+[[bc]]
+type = "pinned"
+group = "clamp"
+dofs = ["z"]
+
+[[load]]
+type = "force"
+group = "clamp"
+vector = [0.0, 0.0, 0.0]
+
+[[load]]
+type = "pressure"
+group = "clamp"
+value = 0.0
+
+[[load]]
+type = "gravity"
+vector = [0.0, 0.0, -9.81]
+
+[[load]]
+type = "remote"
+group = "clamp"
+point = [0.0, 0.0, 0.0]
+force = [0.0, 0.0, 0.0]
+moment = [0.0, 0.0, 0.0]
+coupling = "distributing"

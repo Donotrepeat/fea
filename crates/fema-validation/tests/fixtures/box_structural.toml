@@ -1,0 +1,55 @@
+# Box structural fixture for the CalculiX exporter (task M2-19).
+#
+# Unit cube, structural static: fixed on the x-min face (tag 1), pinned in
+# z on the z-min face (tag 5), a total force and a pressure on the x-max
+# face (tag 2), and gravity on the whole body. Geometry file is a
+# placeholder — tests pair this case with `fema_testkit::box_mesh`
+# instead of a real mesh.
+
+[case]
+name = "box_structural"
+analysis = "structural.static"
+description = "Unit box clamped on x-min, pinned in z on z-min, loaded on x-max"
+
+[geometry]
+file = "geometry.step"
+
+[mesh]
+size = 0.5
+order = 2
+
+[groups]
+clamp = { faces = [1] }
+pins = { faces = [5] }
+tip = { faces = [2] }
+body = { volumes = [1] }
+
+[[material]]
+name = "steel"
+model = "isotropic"
+youngs_modulus = 210.0e9
+poisson_ratio = 0.3
+density = 7850.0
+
+[[bc]]
+type = "fixed"
+group = "clamp"
+
+[[bc]]
+type = "pinned"
+group = "pins"
+dofs = ["z"]
+
+[[load]]
+type = "force"
+group = "tip"
+vector = [1000.0, 0.0, 2000.0]
+
+[[load]]
+type = "pressure"
+group = "tip"
+value = 100000.0
+
+[[load]]
+type = "gravity"
+vector = [0.0, 0.0, -9.80665]

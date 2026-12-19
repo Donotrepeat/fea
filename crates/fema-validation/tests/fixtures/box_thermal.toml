@@ -1,0 +1,49 @@
+# Box thermal fixture for the Elmer exporter (task M3-18).
+#
+# Unit cube, thermal steady: prescribed temperature on the x-min face
+# (tag 1), convection on the y-min face (tag 3), and a volumetric heat
+# source on the whole body. Geometry file is a placeholder — tests pair
+# this case with `fema_testkit::box_mesh` instead of a real mesh.
+
+[case]
+name = "box_thermal"
+analysis = "thermal.steady"
+description = "Unit box with one hot face, one convective face and a volume heat source"
+
+[geometry]
+file = "geometry.step"
+
+[mesh]
+size = 0.5
+order = 2
+
+[groups]
+hot = { faces = [1] }
+cold = { faces = [3] }
+body = { volumes = [1] }
+
+[[material]]
+name = "alu"
+conductivity = 167.0
+specific_heat = 896.0
+density = 2700.0
+emissivity = 0.1
+model = "isotropic"
+youngs_modulus = 210.0e9
+poisson_ratio = 0.3
+
+[[bc]]
+type = "temperature"
+group = "hot"
+value = 348.15
+
+[[bc]]
+type = "convection"
+group = "cold"
+h = 25.0
+ambient = 298.15
+
+[[load]]
+type = "volume_heat"
+group = "body"
+power_density = 1000000.0

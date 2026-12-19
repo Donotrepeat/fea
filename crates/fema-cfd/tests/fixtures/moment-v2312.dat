@@ -1,0 +1,5 @@
+# Moment
+# CofR       : (0.5 0.5 0.5)
+# Time       total_x        total_y        total_z        pressure_x     pressure_y     pressure_z     viscous_x      viscous_y      viscous_z
+0.001        (0.04121 -0.01203 0.009824) (0.041 -0.012 0.0098) (0.00021 -3e-05 2.4e-05)
+0.002        (0.08242 -0.02406 0.019648) (0.082 -0.024 0.0196) (0.00042 -6e-05 4.8e-05)

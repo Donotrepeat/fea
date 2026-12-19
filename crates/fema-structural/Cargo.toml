@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 fema-core.workspace = true
 fema-fem.workspace = true
+fema-mesh.workspace = true
 fema-post.workspace = true
 nalgebra.workspace = true
 rayon.workspace = true
@@ -20,5 +21,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
+fema-testkit.workspace = true
 tempfile.workspace = true
 insta.workspace = true
+serde_json.workspace = true

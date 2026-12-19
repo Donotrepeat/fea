@@ -2,7 +2,13 @@
 
 use crate::error::FemError;
 
-const PRESCRIBED_VALUE_TOLERANCE: f64 = 1.0e-12;
+/// Maximum relative disagreement between two prescriptions of the same DOF
+/// that still count as *consistent* (contracts §9.3), scaled by
+/// `max(1, |value|)` at the use site. Single source of truth: consumers that
+/// mirror the same semantics (e.g. `fema-thermal`'s conflicting fixed
+/// temperature check, task M3-03) import this constant instead of holding
+/// their own copy, so the thresholds cannot silently diverge.
+pub const PRESCRIBED_VALUE_TOLERANCE: f64 = 1.0e-12;
 
 /// The constraint state of a degree of freedom.
 #[derive(Debug, Clone, PartialEq)]

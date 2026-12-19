@@ -1,1 +1,2057 @@
 //! GUI application shell — task M4-01.
+//!
+//! [`FemaApp`] implements [`eframe::App`]; all document logic lives in the
+//! free functions [`open_case`] / [`save_case_to`] operating on
+//! [`AppState`](crate::state::AppState), so the open/save round trip is
+//! testable without a running GUI or renderer.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use glam::Vec2;
+use tracing::{debug, info, warn};
+
+use fema_core::Mesh;
+use fema_core::ids::EntityTag;
+use fema_core::progress::LogLevel;
+use fema_geometry::GeometryModel;
+use fema_post::viz::{Colormap, SkinMesh};
+
+use crate::render::SceneData;
+use crate::state::{AppState, DisplayMode, Selection, persist_recent_files, push_recent};
+use crate::viewcube::CameraAnim;
+
+/// Smallest frame delta the view-cube animation accepts [s]; larger deltas
+/// (paused window, debugger stop) must not jump the animation.
+const MAX_ANIM_DT: f32 = 0.1;
+
+/// Per-frame scene bookkeeping (task M4-04): the selected faces already
+/// incorporated into the built scene, the `scene_version` it was built for
+/// and the built scene itself. A **selection** change bumps `scene_version`
+/// once (see [`update_scene`]), so the cached version alone decides whether
+/// the scene must be rebuilt.
+///
+/// M4-05 refactor of the M4-04 hover policy: a *hover* change is no longer a
+/// scene change — the hovered face is highlighted by the renderer's overlay
+/// ([`crate::render::hover_overlay`]), so `SceneState::selection` only
+/// tracks the selected faces and hover transitions cost a tiny overlay
+/// upload instead of a scene rebuild.
+///
+/// W8-11: the mesh-identity part of the build ([`SceneBase`]: skin
+/// extraction, smooth normals, edge lines) is cached in
+/// [`SceneState::base`] keyed by the `Arc<Mesh>`/`Arc<GeometryModel>`
+/// sources, so a selection transition recomputes only the colors + flat
+/// expansion ([`finish_scene`]) instead of the full O(mesh) extraction.
+#[derive(Default)]
+struct SceneState {
+    /// The selected faces baked into [`SceneState::built`] (hover excluded,
+    /// see the M4-05 policy note).
+    selection: BTreeSet<EntityTag>,
+    built: Option<(u64, SceneData)>,
+    /// Cached mesh-identity base + the sources it was built from
+    /// (compared with `Arc::ptr_eq`). `None` = no cached base (no sources
+    /// yet, or the empty-skin case that always rebuilds).
+    base: Option<CachedSceneBase>,
+    /// CPU face picker over [`SceneState::built`] (task M4-05), rebuilt only
+    /// when the scene rebuilds (`scene_version` bump) — never on hover or
+    /// selection-only changes without a version bump.
+    picker: Option<crate::picking::FacePicker>,
+    /// The section plane baked into [`SceneState::built`] (task M4-08): a
+    /// change bumps `scene_version` once, like a selection change.
+    section: Option<crate::state::SectionPlane>,
+    /// Whether the built scene uses the element-quality colors (task M4-09):
+    /// toggling `ViewSettings::show_quality` changes the colors and bumps
+    /// `scene_version` once. (`show_edges` only gates the renderer's draw of
+    /// the line data, so it needs no rebuild.)
+    quality_lit: bool,
+    /// Display mode baked into the built scene (M4-18): result mode builds
+    /// from the loaded results skin and overlays contours.
+    display: DisplayMode,
+    /// Loaded-results skin `Arc` baked into [`SceneState::base`] (identity).
+    result_skin: Option<Arc<SkinMesh>>,
+    /// Contour inputs baked into the built scene colors (M4-18): a change
+    /// with the same scene source takes the fast color-only path.
+    contour: Option<ContourKey>,
+    /// `(animation active, factor bits)` baked into the current scene
+    /// (M4-19): when animation is active the factor changes every frame and
+    /// forces a scene rebuild/repaint; toggling animate off stops it.
+    animation: Option<(bool, u64)>,
+    /// Hash key of the colored line overlay last pushed to the viewport
+    /// (M4-20/M4-22 glyphs/streamlines/original wireframe).
+    overlay_key: Option<u64>,
+}
+
+/// Contour color inputs baked into the built scene (M4-18).
+#[derive(Debug, Clone, PartialEq)]
+struct ContourKey {
+    /// Selected field name.
+    field: Option<String>,
+    /// Selected component sentinel/index.
+    component: usize,
+    /// Auto range flag.
+    auto_range: bool,
+    /// Manual lower bound (bits, so NaN compares equal).
+    min_bits: u64,
+    /// Manual upper bound (bits).
+    max_bits: u64,
+    /// Colormap.
+    colormap: Colormap,
+    /// Number of bands.
+    bands: usize,
+    /// Loaded result step index.
+    step: usize,
+}
+
+/// A cached [`SceneBase`] together with the sources it was built from.
+struct CachedSceneBase {
+    mesh: Option<Arc<Mesh>>,
+    geometry: Option<Arc<GeometryModel>>,
+    result_skin: Option<Arc<SkinMesh>>,
+    base: crate::scene::SceneBase,
+}
+
+impl CachedSceneBase {
+    /// Whether this cache still matches the state's current sources
+    /// (identity of the `Arc`s on all slots; a same-shape mesh created
+    /// fresh counts as a change — conservative and cheap).
+    fn matches(
+        &self,
+        mesh: Option<&Arc<Mesh>>,
+        geometry: Option<&Arc<GeometryModel>>,
+        result_skin: Option<&Arc<SkinMesh>>,
+    ) -> bool {
+        fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        same(self.mesh.as_ref(), mesh)
+            && same(self.geometry.as_ref(), geometry)
+            && same(self.result_skin.as_ref(), result_skin)
+    }
+}
+
+/// The results skin currently used as the scene source (M4-18): only in
+/// [`DisplayMode::Result`] with loaded results.
+fn active_result_skin(state: &AppState) -> Option<Arc<SkinMesh>> {
+    if state.view.display == DisplayMode::Result {
+        state
+            .results
+            .as_ref()
+            .map(|results| Arc::clone(&results.skin))
+    } else {
+        None
+    }
+}
+
+/// Snapshot of the contour color inputs of `state`.
+fn contour_key(state: &AppState) -> ContourKey {
+    let contour = &state.view.contour;
+    ContourKey {
+        field: contour.field.clone(),
+        component: contour.component,
+        auto_range: contour.auto_range,
+        min_bits: contour.min.to_bits(),
+        max_bits: contour.max.to_bits(),
+        colormap: contour.colormap,
+        bands: contour.bands,
+        step: state.results.as_ref().map_or(0, |results| results.step),
+    }
+}
+
+/// Bumps `scene_version` unless an external caller (e.g. `select_field` /
+/// `select_step`) has already bumped it since the last build (or there is no
+/// built scene yet — the first build uploads at the current version).
+fn bump_if_current(state: &mut AppState, scene: &SceneState) {
+    if scene
+        .built
+        .as_ref()
+        .is_some_and(|(version, _)| *version == state.scene_version)
+    {
+        state.touch_scene();
+    }
+}
+
+/// The eframe application: owns the shared [`AppState`] (contracts §16) and
+/// the offscreen 3D viewport (task M4-03, `render::Viewport` facade).
+///
+/// `fema gui` (task M4-26) launches it through [`run_with`], optionally with
+/// a case pre-opened via [`FemaApp::with_case`].
+pub struct FemaApp {
+    /// Shared document/state operated on by all panels.
+    pub state: AppState,
+    /// Offscreen wgpu 3D renderer (task M4-03). All wgpu code lives behind
+    /// this facade; the viewport renders only when camera / scene version /
+    /// view settings / panel size change.
+    viewport: crate::render::Viewport,
+    /// View-cube camera animation currently in flight (task M4-06).
+    ///
+    /// Additive to §16: transient per-session interaction state, kept next
+    /// to (not inside) `ViewSettings` because it is not a persisted setting.
+    /// The animation is advanced and applied in `ui()` before the viewport
+    /// renders, and dropped once it reaches its target.
+    viewcube_anim: Option<CameraAnim>,
+    /// Last window title sent to the viewport (avoids re-sending every frame).
+    last_title: String,
+    /// Scene build cache (task M4-04, see [`SceneState`]).
+    scene: SceneState,
+}
+
+impl FemaApp {
+    /// Creates the application with a fresh, untitled document.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut state = AppState::new();
+        info!(recent_files = state.recent_files.len(), "FEMA GUI starting");
+        // Welcome hint (M4-26): an empty document should tell the user how
+        // to get started; the log panel is the visible surface at startup.
+        state.push_log(
+            LogLevel::Info,
+            "app",
+            "Welcome to FEMA — press Ctrl+O to open a case file",
+        );
+        Self {
+            state,
+            viewport: crate::render::Viewport::new(),
+            viewcube_anim: None,
+            last_title: String::new(),
+            scene: SceneState::default(),
+        }
+    }
+
+    /// Creates the application and opens `path` as the initial document
+    /// (`fema gui case.toml`, task M4-26).
+    ///
+    /// "Load errors → dialog, not crash": a case that fails to load (missing
+    /// file, parse error) does not abort the startup — the document stays
+    /// empty and the error becomes an error line in the log panel (no dialog
+    /// can be shown before the first frame).
+    ///
+    /// This constructor is **side-effect-free**: it does not persist the
+    /// recent-files list (tests use it headlessly and must not touch the
+    /// user's `~/.config/fema/gui.toml`). Persistence happens in [`run_with`]
+    /// for the successful startup case, in the save paths, and on exit
+    /// ([`eframe::App::save`]).
+    #[must_use]
+    pub fn with_case(path: &Path) -> Self {
+        let mut app = Self::new();
+        match open_case(&mut app.state, path) {
+            Ok(()) => {}
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "opening the startup case failed");
+                app.state.push_log(LogLevel::Error, "case", err.to_string());
+            }
+        }
+        app
+    }
+
+    /// Shows an *open case* file dialog, parses the chosen TOML file and
+    /// installs it as the current document.
+    pub fn open_case_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("FEMA case", &["toml"])
+            .pick_file()
+        else {
+            debug!("open dialog cancelled");
+            return;
+        };
+        if let Err(err) = open_case(&mut self.state, &path) {
+            warn!(path = %path.display(), error = %err, "opening case failed");
+            self.state
+                .push_log(LogLevel::Error, "case", err.to_string());
+        } else {
+            persist_recent_files(&self.state);
+        }
+    }
+
+    /// Saves the current document to its path, showing a *save as* dialog
+    /// first when the document has no path yet.
+    ///
+    /// Before-save validation (M4-24): the report is stored in
+    /// `state.validation` and shown in the Validation panel. Warnings (and a
+    /// clean report) proceed; **errors block the save** and open a "Save
+    /// anyway?" confirmation instead — saving anyway is allowed (it is the
+    /// user's file) but never silent.
+    pub fn save_case_dialog(&mut self) {
+        // Every save attempt retires a pending "Save anyway?" confirmation:
+        // otherwise a fix-then-Ctrl+S sequence would leave the stale dialog
+        // open (and its "Save anyway" button would re-save the document).
+        self.state.save_confirm = None;
+
+        let existing = self.state.case_path.clone();
+        let path = match existing {
+            Some(path) => path,
+            None => match self.pick_save_path() {
+                Some(path) => path,
+                None => return, // dialog cancelled; document stays dirty
+            },
+        };
+
+        let report = crate::panels::validation::run_validation(&self.state);
+        let decision = crate::panels::validation::save_decision(&report);
+        self.state.validation = Some(report);
+        match decision {
+            crate::panels::validation::SaveDecision::Allow => self.save_now(&path),
+            crate::panels::validation::SaveDecision::BlockWithOffer => {
+                let (errors, warnings) = self.state.validation.as_ref().map_or((0, 0), |r| {
+                    (r.errors().count(), r.diagnostics.len() - r.errors().count())
+                });
+                warn!(
+                    path = %path.display(),
+                    errors, warnings,
+                    "save blocked by validation errors; offering to save anyway"
+                );
+                self.state.push_log(
+                    LogLevel::Warn,
+                    "case",
+                    format!(
+                        "save blocked: {errors} validation error(s), {warnings} warning(s) \
+                         (see the Validation panel)"
+                    ),
+                );
+                self.state.save_confirm = Some(path);
+            }
+        }
+    }
+
+    /// Saves without validation — the "Save anyway" confirmation path and the
+    /// post-validation `Allow` path.
+    fn save_now(&mut self, path: &Path) {
+        if let Err(err) = save_case_to(&mut self.state, path) {
+            warn!(path = %path.display(), error = %err, "saving case failed");
+            self.state
+                .push_log(LogLevel::Error, "case", err.to_string());
+        } else {
+            persist_recent_files(&self.state);
+        }
+    }
+
+    /// Runs the *save as* dialog; returns the chosen (non-existent or
+    /// `.toml`-suffixed) path, or `None` when the dialog is cancelled.
+    fn pick_save_path(&self) -> Option<PathBuf> {
+        let name = format!("{}.toml", self.state.case.case.name);
+        rfd::FileDialog::new()
+            .add_filter("FEMA case", &["toml"])
+            .set_file_name(&name)
+            .save_file()
+    }
+
+    /// Handles a pending viewport export action (M4-25) requested by the
+    /// Results panel. Called after the central panel has uploaded the current
+    /// scene and rendered the frame; the capture path then performs its own
+    /// fresh overlay-free render from the renderer's current scene buffers.
+    fn handle_export_request(&mut self) {
+        match self.state.export_request.take() {
+            Some(crate::state::ExportAction::SaveImage) => self.export_image_dialog(),
+            Some(crate::state::ExportAction::UseInReport) => self.export_image_to_report(),
+            None => {}
+        }
+    }
+
+    /// "Export image…": captures the viewport, asks for a save path with the
+    /// native dialog and writes the PNG. Dialog cancellation is silent.
+    fn export_image_dialog(&mut self) {
+        let png = match capture_current_viewport(&self.state, &self.viewport) {
+            Ok(png) => png,
+            Err(err) => {
+                self.log_export_error(err);
+                return;
+            }
+        };
+        let default_name = crate::export::default_png_file_name(&self.state.case.case.name);
+        let Some(mut path) = rfd::FileDialog::new()
+            .add_filter("PNG image", &["png"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            debug!("viewport export dialog cancelled");
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("png");
+        }
+        match std::fs::write(&path, &png) {
+            Ok(()) => {
+                info!(path = %path.display(), "viewport image exported");
+                self.state.push_log(
+                    LogLevel::Info,
+                    "export",
+                    format!("exported viewport image to {}", path.display()),
+                );
+            }
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "writing viewport image failed");
+                self.state.push_log(
+                    LogLevel::Error,
+                    "export",
+                    format!("writing viewport image {}: {err}", path.display()),
+                );
+            }
+        }
+    }
+
+    /// "Use in report": captures the viewport, writes it into the loaded
+    /// results directory's `report/images/` and regenerates the report.
+    fn export_image_to_report(&mut self) {
+        let Some(results_dir) = self
+            .state
+            .results
+            .as_ref()
+            .map(|results| results.dir.clone())
+        else {
+            self.state.push_log(
+                LogLevel::Error,
+                "export",
+                "load analysis results before using the viewport image in the report",
+            );
+            return;
+        };
+        let png = match capture_current_viewport(&self.state, &self.viewport) {
+            Ok(png) => png,
+            Err(err) => {
+                self.log_export_error(err);
+                return;
+            }
+        };
+        match crate::export::use_in_report(&results_dir, &png, &self.state) {
+            Ok(report) => {
+                info!(report = %report.display(), "viewport image used in report");
+                self.state.push_log(
+                    LogLevel::Info,
+                    "export",
+                    format!("used viewport image in report {}", report.display()),
+                );
+            }
+            Err(err) => self.log_export_error(err),
+        }
+    }
+
+    /// Logs a viewport export failure to tracing and the log panel.
+    fn log_export_error(&mut self, err: anyhow::Error) {
+        warn!(error = %err, "viewport export failed");
+        self.state.push_log(
+            LogLevel::Error,
+            "export",
+            format!("viewport export failed: {err:#}"),
+        );
+    }
+}
+
+impl Default for FemaApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl eframe::App for FemaApp {
+    /// Non-UI per-frame work: background job events, keyboard shortcuts and
+    /// the window title.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Background jobs (M4-16): let workers wake the UI on events, drain
+        // the channel into the shared state (single writer) and repaint on
+        // events — plus a periodic tick while a job is active for the spinner.
+        self.state.jobs.attach_repaint(ctx);
+        if crate::jobs::poll(&mut self.state) {
+            ctx.request_repaint();
+        }
+        if self.state.jobs.is_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
+        // Keyboard shortcuts: Ctrl+O open, Ctrl+S save, Ctrl+C cancel a job.
+        let mut open = false;
+        let mut save = false;
+        let mut cancel_job = false;
+        ctx.input(|input| {
+            if input.modifiers.ctrl {
+                open |= input.key_pressed(egui::Key::O);
+                save |= input.key_pressed(egui::Key::S);
+                cancel_job |= input.key_pressed(egui::Key::C);
+            }
+        });
+        if open {
+            self.open_case_dialog();
+        }
+        if save {
+            self.save_case_dialog();
+        }
+        if cancel_job {
+            self.state.jobs.cancel();
+        }
+
+        // Window title with a dirty marker; only re-send when it changed.
+        let title = self.state.window_title();
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // View-cube camera animation (M4-06): advance it with the smoothed
+        // frame time and apply the interpolated camera before anything
+        // renders. The camera change per frame also re-renders the viewport.
+        let ctx = ui.ctx().clone();
+        if let Some(anim) = &mut self.viewcube_anim {
+            anim.advance(ctx.input(|input| input.stable_dt.min(MAX_ANIM_DT)));
+            self.state.view.camera = anim.current();
+            if anim.is_done() {
+                self.viewcube_anim = None; // camera is exactly at the target
+            }
+        }
+        // While an animation is in flight egui must be asked for more frames:
+        // without this it only repaints on interaction and a still mouse
+        // freezes the camera mid-flight (the per-frame camera change then
+        // re-renders the viewport through the RenderSignature path).
+        if animation_needs_frames(self.viewcube_anim.as_ref()) {
+            ctx.request_repaint();
+        }
+        // M4-19: mode-shape animation requests continuous frames while active
+        // and stops as soon as the animate flag is toggled off.
+        if crate::panels::results::deformation_animation_active(&self.state) {
+            ctx.request_repaint();
+        }
+
+        // Right sidebar: model tree (panel bodies are filled by later tasks).
+        egui::Panel::right("fema_sidebar")
+            .resizable(true)
+            .default_size(280.0)
+            .show(ui, |ui| crate::panels::tree::show(ui, &mut self.state));
+
+        // Validation panel (M4-24): before-save validation display and
+        // dependency status, next to the model tree.
+        egui::Panel::right("fema_validation_panel")
+            .resizable(true)
+            .default_size(280.0)
+            .show(ui, |ui| {
+                crate::panels::validation::show(ui, &mut self.state)
+            });
+
+        // Section-plane controls (M4-08): enable, origin sliders, normal
+        // presets. Changes bump scene_version inside the controls.
+        egui::Panel::right("fema_section_panel")
+            .resizable(true)
+            .default_size(260.0)
+            .show(ui, |ui| crate::section::show_controls(ui, &mut self.state));
+
+        // Bottom log panel (M4-16): job progress, cancel and log history.
+        egui::Panel::bottom("fema_log_panel")
+            .resizable(true)
+            .default_size(160.0)
+            .show(ui, |ui| crate::panels::log::show(ui, &mut self.state));
+
+        // Central area: the tree-selection-driven property panel host
+        // (W10-1, `panels::properties`) docked on the right next to the
+        // viewport, and the offscreen wgpu render (M4-03) shown as an egui
+        // image in the remaining space. The GPU work happens inside
+        // `Viewport::render` only when something changed; egui just repaints
+        // the texture otherwise.
+        let state = &mut self.state;
+        let viewport = &mut self.viewport;
+        let anim = &mut self.viewcube_anim;
+        let scene = &mut self.scene;
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::Panel::right("fema_properties_panel")
+                .resizable(true)
+                .default_size(320.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .show(ui, |ui| crate::panels::properties::show(ui, state));
+                });
+            show_viewport(ui, state, viewport, anim, scene);
+        });
+
+        // Viewport export actions (M4-25): handled after the central panel
+        // (including the viewport) has uploaded this frame's scene. The export
+        // path performs a fresh overlay-free capture render, so hover state
+        // updated after `show_viewport`'s render and the on-screen overlays do
+        // not leak into the PNG.
+        if self.state.export_request.is_some() {
+            self.handle_export_request();
+            ui.ctx().request_repaint();
+        }
+
+        // "Save anyway?" confirmation (M4-24): shown while a save is blocked
+        // by validation errors. The simple two-step variant of a modal — a
+        // fixed window with two buttons driven by `state.save_confirm`.
+        if let Some(path) = self.state.save_confirm.clone() {
+            let (errors, warnings) = self.state.validation.as_ref().map_or((0, 0), |r| {
+                (r.errors().count(), r.diagnostics.len() - r.errors().count())
+            });
+            egui::Window::new("Save anyway?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!(
+                        "The case has {errors} validation error(s) and {warnings} warning(s)."
+                    ));
+                    ui.add_space(4.0);
+                    ui.label(
+                        "Saving anyway writes the file as-is (it is your file), but the \
+                         analysis may not run. The details are in the Validation panel.",
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save anyway").clicked() {
+                            self.state.save_confirm = None;
+                            self.save_now(&path);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.state.save_confirm = None;
+                        }
+                    });
+                });
+        }
+    }
+
+    /// Persists the recent-files list when the application exits.
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        persist_recent_files(&self.state);
+    }
+}
+
+/// Draws the central 3D viewport: the offscreen wgpu image, or a placeholder
+/// when the renderer is unavailable / the panel is degenerate (task M4-03),
+/// plus the view-cube overlay (M4-06).
+fn show_viewport(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    viewport: &mut crate::render::Viewport,
+    anim: &mut Option<CameraAnim>,
+    scene: &mut SceneState,
+) {
+    let ctx = ui.ctx().clone();
+    let rect = ui.available_rect_before_wrap();
+    let pixels_per_point = ctx.pixels_per_point();
+    // Physical pixel size of the panel (surface-aware rendering).
+    let size = [
+        (rect.width() * pixels_per_point).round().max(0.0) as u32,
+        (rect.height() * pixels_per_point).round().max(0.0) as u32,
+    ];
+
+    // Build / rebuild the scene when needed and offer it to the viewport
+    // (task M4-04; `Viewport::upload` skips already-uploaded versions).
+    let time = ctx.input(|input| input.time);
+    update_scene_at(state, viewport, scene, time);
+
+    let texture = if size[0] > 0 && size[1] > 0 {
+        viewport.render(&ctx, &state.view.camera, &state.view, size)
+    } else {
+        viewport.texture_id()
+    };
+
+    match texture {
+        Some(id) => {
+            // 1:1 display: the texture size in points is the physical size
+            // divided by the pixels-per-point scale.
+            let display_size = egui::Vec2::new(
+                size[0] as f32 / pixels_per_point,
+                size[1] as f32 / pixels_per_point,
+            );
+            // Click-sensing image (M4-05): the response carries the
+            // viewport's hover/click state; the view-cube widgets drawn
+            // afterwards sit on top and win the hit-test over it.
+            let response =
+                ui.add(egui::Image::from_texture((id, display_size)).sense(egui::Sense::click()));
+
+            // View-cube overlay (M4-06) on top of the rendered image; a
+            // clicked face returns the animation the app should store.
+            let camera = state.view.camera;
+            if let Some(requested) = crate::viewcube::draw(ui, &camera, anim) {
+                *anim = Some(requested);
+            }
+
+            // Face picking (M4-05): hover + click/shift-click selection.
+            // Called after the view cube so the view cube's widgets have
+            // registered their responses for this frame's hit-test; the
+            // image response's rect is exactly the displayed texture.
+            let image_rect = response.rect;
+            viewport_interaction(
+                &ctx,
+                state,
+                scene,
+                &response,
+                image_rect,
+                size,
+                pixels_per_point,
+            );
+
+            // Hover overlay refresh (M4-05): after the interaction so a new
+            // hover state reaches the renderer on the next repaint.
+            update_hover(state, viewport, scene);
+
+            // Contour color legend overlay (M4-18): color bar + ticks,
+            // clickable to toggle auto/manual range, with manual range
+            // controls. Painted in a foreground egui area after the view
+            // cube so it neither steals viewport drags nor hides the cube.
+            crate::panels::results::legend_overlay(&ctx, state, image_rect);
+        }
+        None => {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.heading("no 3D viewport");
+                    ui.add_space(8.0);
+                    ui.label(
+                        "The 3D renderer is not available on this machine \
+                         (no usable GPU/wgpu adapter was found).",
+                    );
+                });
+            });
+        }
+    }
+}
+
+/// Builds / rebuilds the scene when needed and offers it to the viewport
+/// (task M4-04 call site, refactored by task M4-05).
+///
+/// Rebuild policy: a **selection** change is a scene change — like the
+/// step/field selections of M4-03, it bumps `scene_version` once
+/// ([`AppState::touch_scene`]) so the renderer re-uploads. The scene is then
+/// rebuilt exactly when `scene_version` changed since the last build
+/// ([`SceneState::built`]) and handed to `Viewport::upload`, whose
+/// `UploadTracker` skips already-uploaded versions. Selection comparisons
+/// are cheap (`BTreeSet<EntityTag>` equality), so this runs every frame.
+///
+/// M4-05 (hover policy refactor of M4-04): a *hover* change is **not** a
+/// scene change. The scene is always built hover-neutral (`hovered_face`
+/// masked out) and the hovered face is highlighted by the renderer's
+/// overlay (`Viewport::set_hover`, see [`update_hover`]) — a hover
+/// transition costs a tiny overlay upload, no scene rebuild/re-upload.
+///
+/// The CPU [`FacePicker`] is rebuilt here too — only when the scene
+/// rebuilds (version bump), matching the "BVH rebuilt on scene_version bump
+/// only" requirement.
+///
+/// W8-11: the rebuild reuses [`SceneState::base`] when the mesh/geometry
+/// sources are unchanged (identity via `Arc::ptr_eq`), so a selection
+/// transition pays only for the color expansion, not the O(mesh) skin
+/// extraction.
+#[cfg(test)]
+fn update_scene(
+    state: &mut AppState,
+    viewport: &mut crate::render::Viewport,
+    scene: &mut SceneState,
+) {
+    update_scene_at(state, viewport, scene, 0.0);
+}
+
+/// Hash key of the colored line overlay inputs (M4-20/M4-22).
+///
+/// Includes the result-set/skin **identity** (Arc pointers, W10-4) in
+/// addition to the results directory and step: re-running into the same
+/// results directory installs fresh `Arc<ResultSet>`/`Arc<SkinMesh>`
+/// instances, so the key changes even though `dir`/`step`/settings are
+/// unchanged and [`crate::render::Viewport::set_overlay_lines`] re-uploads
+/// the GPU overlay instead of reusing stale glyphs/streamlines.
+fn overlay_key(state: &AppState) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match state.results.as_ref() {
+        Some(results) => {
+            results.step.hash(&mut hasher);
+            results.dir.hash(&mut hasher);
+            (Arc::as_ptr(&results.set) as usize).hash(&mut hasher);
+            (Arc::as_ptr(&results.skin) as usize).hash(&mut hasher);
+        }
+        None => {
+            0_usize.hash(&mut hasher);
+        }
+    }
+    state.view.show_original.hash(&mut hasher);
+    if let Some(vectors) = state.view.vectors.as_ref() {
+        true.hash(&mut hasher);
+        vectors.field.hash(&mut hasher);
+        vectors.density.hash(&mut hasher);
+        vectors.scale.to_bits().hash(&mut hasher);
+        let mode = match vectors.color_mode {
+            crate::state::VectorColorMode::Solid => 0_u8,
+            crate::state::VectorColorMode::Magnitude => 1_u8,
+        };
+        mode.hash(&mut hasher);
+        crate::panels::results::colormap_tag(vectors.colormap).hash(&mut hasher);
+    } else {
+        false.hash(&mut hasher);
+    }
+    if state.view.streamlines.is_some() {
+        true.hash(&mut hasher);
+        crate::streamlines_view::streamline_cache_key(state)
+            .unwrap_or(0)
+            .hash(&mut hasher);
+    } else {
+        false.hash(&mut hasher);
+    }
+    state.case.groups.iter().for_each(|(name, def)| {
+        name.hash(&mut hasher);
+        def.faces.hash(&mut hasher);
+    });
+    hasher.finish()
+}
+
+fn update_scene_at(
+    state: &mut AppState,
+    viewport: &mut crate::render::Viewport,
+    scene: &mut SceneState,
+    time: f64,
+) {
+    let mut structural = false;
+    if state.selection.faces != scene.selection {
+        debug!(
+            faces = state.selection.faces.len(),
+            "selection changed; bumping the scene"
+        );
+        state.touch_scene();
+        scene.selection = state.selection.faces.clone();
+        structural = true;
+    }
+    // M4-08: a section-plane change is a scene change too (one bump).
+    if state.view.section != scene.section {
+        state.touch_scene();
+        scene.section = state.view.section;
+        structural = true;
+    }
+    // M4-09: toggling the quality view changes the scene colors.
+    if state.view.show_quality != scene.quality_lit {
+        state.touch_scene();
+        scene.quality_lit = state.view.show_quality;
+        structural = true;
+    }
+    // M4-18: result mode builds the scene from the loaded results skin
+    // instead of the mesh/geometry source. A source/display switch is a
+    // structural scene change (one bump unless a caller already bumped).
+    let result_skin = active_result_skin(state);
+    let same_result_skin = match (&scene.result_skin, &result_skin) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if scene.display != state.view.display || !same_result_skin {
+        bump_if_current(state, scene);
+        scene.display = state.view.display;
+        scene.result_skin = result_skin.clone();
+        structural = true;
+    }
+
+    let now_key = contour_key(state);
+    let contour_changed = scene.contour.as_ref() != Some(&now_key);
+    let result_display = state.view.display == DisplayMode::Result;
+
+    // M4-19: deformation/animation state. While animating, the phase factor
+    // changes every frame and must rebuild the exhausted scene; toggling
+    // animate off changes back to the static factor and stops the loop.
+    let animation_active = crate::panels::results::deformation_animation_active(state);
+    let animation_factor = crate::panels::results::deform_factor_for_state(state, time);
+    let animation_state = (animation_active, animation_factor.to_bits());
+    let animation_changed = match scene.animation {
+        None => {
+            scene.animation = Some(animation_state);
+            false
+        }
+        Some(previous) => previous != animation_state,
+    };
+    if animation_changed {
+        bump_if_current(state, scene);
+        scene.animation = Some(animation_state);
+    }
+
+    // M4-18 fast color path: only contour colors changed while the scene
+    // source is unchanged (range/colormap/component edits, or field/step
+    // selections that bumped scene_version above): recompute vertex colors
+    // and rewrite only the renderer's color buffer — no rebuild, no full
+    // scene upload. Section-clipped scenes need the clipping re-run, so they
+    // take the rebuild path below.
+    if !structural
+        && contour_changed
+        && result_display
+        && state
+            .view
+            .section
+            .as_ref()
+            .is_none_or(|section| !section.enabled)
+        && let Some(vertex_colors) = crate::panels::results::active_contour_colors(state)
+        && let Some(cached) = scene.base.as_ref()
+    {
+        let colors = crate::scene::contour_scene_colors(
+            &cached.base.skin,
+            &vertex_colors,
+            &state.selection.faces,
+        );
+        let capture_colors = (!state.selection.faces.is_empty()).then(|| {
+            crate::scene::contour_scene_colors(&cached.base.skin, &vertex_colors, &BTreeSet::new())
+        });
+        if let Some((version, data)) = scene.built.as_mut()
+            && colors.len() == data.colors.len()
+            && viewport.update_colors_for_version_with_capture(
+                state.scene_version,
+                &colors,
+                capture_colors.as_deref(),
+            )
+        {
+            data.colors.clone_from_slice(&colors);
+            data.capture_colors = capture_colors;
+            *version = state.scene_version;
+            scene.contour = Some(now_key.clone());
+            return;
+        }
+    }
+
+    let built_current = scene
+        .built
+        .as_ref()
+        .is_some_and(|(version, _)| *version == state.scene_version);
+    let contour_rebuild = contour_changed && result_display;
+    // A contour rebuild without an existing version bump must still reach
+    // the renderer through the normal upload path.
+    if contour_rebuild && built_current && !structural {
+        state.touch_scene();
+    }
+    let needs_rebuild = structural || !built_current || contour_rebuild || animation_changed;
+    if needs_rebuild {
+        // Cache check (W8-11): keep the base when the sources did not change.
+        let base_matches = scene.base.as_ref().is_some_and(|cached| {
+            if result_skin.is_some() {
+                cached.matches(None, None, result_skin.as_ref())
+            } else {
+                cached.matches(state.mesh.as_ref(), state.geometry.as_ref(), None)
+            }
+        });
+        if !base_matches {
+            let base = match &result_skin {
+                Some(skin) => crate::scene::scene_base_from_skin((**skin).clone()),
+                None => crate::scene::scene_base(state.mesh.as_deref(), state.geometry.as_deref()),
+            };
+            scene.base = base.map(|base| CachedSceneBase {
+                mesh: if result_skin.is_some() {
+                    None
+                } else {
+                    state.mesh.clone()
+                },
+                geometry: if result_skin.is_some() {
+                    None
+                } else {
+                    state.geometry.clone()
+                },
+                result_skin: result_skin.clone(),
+                base,
+            });
+        }
+        // Hover-neutral selection: the hovered face is rendered by the
+        // overlay, never baked into the scene colors (M4-05 policy).
+        let selection = Selection {
+            faces: state.selection.faces.clone(),
+            hovered_face: None,
+        };
+        // M5-19: unstructured CFD result skins carry `tri_face = patch index
+        // + 1`; use the patch names as synthetic groups so every boundary
+        // patch gets its own palette color (case groups reference CAD face
+        // tags, not patch indices).
+        let patch_groups = if result_display {
+            match state.results.as_ref().map(|results| &results.set.mesh) {
+                Some(fema_post::results::ResultMesh::Unstructured { patches, .. }) => {
+                    Some(crate::scene::unstructured_patch_groups(patches))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let groups = patch_groups.as_ref().unwrap_or(&state.case.groups);
+        let mut data = match scene.base.as_ref() {
+            Some(cached) => {
+                crate::scene::finish_scene_with_view(&cached.base, &selection, groups, &state.view)
+            }
+            None => SceneData::empty(),
+        };
+        // M4-18: contour colors from the selected result field/step replace
+        // the group/quality face colors on the result skin. Selected faces
+        // keep the selection highlight via `contour_scene_colors`.
+        if result_display
+            && let Some(vertex_colors) = crate::panels::results::active_contour_colors(state)
+            && let Some(cached) = scene.base.as_ref()
+        {
+            let colors = crate::scene::contour_scene_colors(
+                &cached.base.skin,
+                &vertex_colors,
+                &state.selection.faces,
+            );
+            if colors.len() == data.colors.len() {
+                data.colors = colors;
+                data.capture_colors = (!state.selection.faces.is_empty()).then(|| {
+                    crate::scene::contour_scene_colors(
+                        &cached.base.skin,
+                        &vertex_colors,
+                        &BTreeSet::new(),
+                    )
+                });
+            }
+        }
+        // M4-19: exaggerated deformed shape / mode animation transforms the
+        // flat scene vertices (and wireframe) from the active nodal
+        // displacement field sampled at skin vertices.
+        if result_display
+            && let Some(deformed) = crate::panels::results::deformed_skin_positions(state, time)
+            && let Some(cached) = scene.base.as_ref()
+        {
+            crate::scene::apply_deformation_to_scene(&mut data, &cached.base.skin, &deformed);
+        }
+        // M4-08: clip the scene against the active section plane (no-op for
+        // a disabled / absent plane); the picker below is built from the
+        // clipped scene, so culled faces cannot be picked.
+        let bounds = data.bounds;
+        crate::section::apply_section(&mut data, &state.view.section, &bounds);
+        // BVH rebuilt on scene_version bump only (task M4-05).
+        scene.picker = Some(crate::picking::FacePicker::new(&data));
+        scene.built = Some((state.scene_version, data));
+        scene.contour = Some(now_key);
+    } else if contour_changed {
+        scene.contour = Some(now_key);
+    }
+    if let Some((_, data)) = scene.built.as_ref() {
+        viewport.upload(state.scene_version, data);
+    }
+
+    // M4-20/M4-22/M4-19: colored line overlay (vector glyphs, streamlines,
+    // optional original undeformed wireframe). Rebuilt only when its input
+    // key changes; the viewport skips unchanged uploads too.
+    let overlay_key = overlay_key(state);
+    if scene.overlay_key != Some(overlay_key) || needs_rebuild {
+        let mut parts = Vec::new();
+        if let Some(glyphs) = crate::glyphs::active_vector_glyphs(state) {
+            parts.push(glyphs);
+        }
+        if let Some(glyphs) = crate::streamlines_view::active_streamline_glyphs(state) {
+            parts.push(glyphs);
+        }
+        if state.view.show_original
+            && result_display
+            && crate::panels::results::deformed_skin_positions(state, time).is_some()
+            && let Some(cached) = scene.base.as_ref()
+        {
+            let (line_vertices, indices) = &cached.base.lines;
+            if !indices.is_empty() {
+                parts.push(crate::glyphs::GlyphData {
+                    line_vertices: line_vertices.clone(),
+                    indices: indices.clone(),
+                    colors: vec![[130, 150, 180]; line_vertices.len()],
+                });
+            }
+        }
+        let merged = if parts.is_empty() {
+            None
+        } else {
+            let merged = crate::glyphs::merge_glyph_data(&parts);
+            (!merged.is_empty()).then_some(merged)
+        };
+        viewport.set_overlay_lines(overlay_key, merged.as_ref());
+        scene.overlay_key = Some(overlay_key);
+    }
+}
+
+/// Updates the hover overlay after the pointer interaction: derives the
+/// hovered face target from [`AppState::selection`] and the built scene and
+/// hands it to `Viewport::set_hover` (task M4-05).
+///
+/// Policy: a hovered face is highlighted only when it exists in the built
+/// scene and is **not selected** (selected faces keep their selection
+/// color, matching the pre-M4-05 `build_scene` behavior where selection
+/// overrode hover).
+fn update_hover(state: &AppState, viewport: &mut crate::render::Viewport, scene: &SceneState) {
+    let data = scene.built.as_ref().map(|(_, data)| data);
+    let face = hover_target(state, data);
+    let overlay =
+        face.and_then(|face| data.and_then(|data| crate::render::hover_overlay(data, face)));
+    viewport.set_hover(state.scene_version, overlay);
+}
+
+/// The face the hover overlay should highlight: the hovered face when it
+/// exists in the built scene and is not selected; `None` otherwise (clears
+/// the overlay). Pure helper, unit-tested headlessly.
+#[must_use]
+fn hover_target(state: &AppState, data: Option<&SceneData>) -> Option<EntityTag> {
+    let face = state.selection.hovered_face?;
+    if state.selection.faces.contains(&face) {
+        return None; // selection color wins over hover (M4-04 behaviour kept)
+    }
+    if data.is_some_and(|data| data.face_ranges.contains_key(&face)) {
+        Some(face)
+    } else {
+        None
+    }
+}
+
+/// Viewport pointer interaction (task M4-05): hover → `hovered_face`
+/// (without touching `scene_version`) and click / shift-click →
+/// `selection.faces` via [`crate::picking::apply_click`].
+///
+/// `response` is the viewport image's widget response (the view-cube
+/// overlay widgets are created after it, so they win the hover/click
+/// hit-test over the viewport). `rect`/`size` are the rendered image's
+/// rectangle in points and its physical-pixel size; `pixels_per_point`
+/// converts the pointer position into the physical-pixel screen space
+/// `Camera::ray_through` and the renderer work in.
+fn viewport_interaction(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    scene: &SceneState,
+    response: &egui::Response,
+    rect: egui::Rect,
+    size: [u32; 2],
+    pixels_per_point: f32,
+) {
+    if !response.hovered() {
+        // Pointer left the viewport (or is over the view cube): clear.
+        if state.selection.hovered_face.is_some() {
+            state.selection.hovered_face = None;
+        }
+        return;
+    }
+    let Some(pointer) = response.hover_pos() else {
+        return;
+    };
+    let Some(picker) = scene.picker.as_ref() else {
+        return;
+    };
+    // Screen point in physical pixels (the renderer's coordinate space).
+    let offset = pointer - rect.min;
+    let screen = Vec2::new(offset.x * pixels_per_point, offset.y * pixels_per_point);
+    let viewport_px = Vec2::new(size[0] as f32, size[1] as f32);
+    // M4-08: pick against the active section plane (the built scene and
+    // picker are both clipped to an enabled plane; disabled/absent = no clip).
+    let clip = state
+        .view
+        .section
+        .as_ref()
+        .and_then(crate::picking::ClipPlane::from_section);
+    let hit = picker.pick_at_screen(screen, viewport_px, &state.view.camera, clip);
+    let face = hit.map(|(face, _, _)| face);
+
+    // Hover updates must not bump scene_version (M4-05 policy): the overlay
+    // handles the highlight.
+    if state.selection.hovered_face != face {
+        state.selection.hovered_face = face;
+    }
+    if response.clicked() {
+        let shift = ctx.input(|input| input.modifiers.shift);
+        crate::picking::apply_click(&mut state.selection, face, shift);
+        // Ctrl-drag box-select is out of scope in v1 (task note).
+    }
+}
+
+/// Opens the case file at `path`, installs it as the current document and
+/// updates the recent-files list.
+///
+/// Per-case derived data (geometry, mesh, results, validation, selection) is
+/// cleared; the dirty flag is cleared on success.
+///
+/// # Errors
+/// [`anyhow::Error`] naming the file when reading or parsing fails.
+pub fn open_case(state: &mut AppState, path: &Path) -> anyhow::Result<()> {
+    let loaded = fema_core::LoadedCase::load(path)
+        .map_err(|err| anyhow::anyhow!("opening case file {path:?} failed: {err}"))?;
+    state.case = loaded.case;
+    state.case_path = Some(path.to_owned());
+    state.dirty = false;
+    state.clear_derived();
+    push_recent(&mut state.recent_files, path);
+    info!(path = %path.display(), "case opened");
+    state.push_log(LogLevel::Info, "case", format!("opened {}", path.display()));
+    Ok(())
+}
+
+/// Captures the current viewport as a fresh overlay-free PNG for the export
+/// actions (M4-25), applying the optional watermark toggle with the case name
+/// and current UTC date.
+fn capture_current_viewport(
+    state: &AppState,
+    viewport: &crate::render::Viewport,
+) -> anyhow::Result<Vec<u8>> {
+    let renderer = viewport.renderer().ok_or_else(|| {
+        anyhow::anyhow!(
+            "the 3D viewport is not available (no GPU renderer was created), so there is \
+             no image to export"
+        )
+    })?;
+    let watermark = state.export_watermark.then(|| {
+        format!(
+            "{}  {}",
+            state.case.case.name,
+            chrono::Utc::now().format("%Y-%m-%d")
+        )
+    });
+    crate::export::capture_viewport_with_watermark(renderer, watermark.as_deref())
+}
+
+/// Saves the current document to `path` (atomically via [`Case::save`]),
+/// clears the dirty flag and updates the recent-files list.
+///
+/// # Errors
+/// [`anyhow::Error`] when serialization or writing fails.
+pub fn save_case_to(state: &mut AppState, path: &Path) -> anyhow::Result<()> {
+    state
+        .case
+        .save(path)
+        .map_err(|err| anyhow::anyhow!("saving case file {path:?} failed: {err}"))?;
+    state.case_path = Some(path.to_owned());
+    state.dirty = false;
+    push_recent(&mut state.recent_files, path);
+    info!(path = %path.display(), "case saved");
+    state.push_log(LogLevel::Info, "case", format!("saved {}", path.display()));
+    Ok(())
+}
+
+/// Whether the view-cube animation still needs frames: `true` while an
+/// animation is in flight and not yet at its target. Pure gate for the
+/// `ctx.request_repaint()` call in [`FemaApp::ui`] (unit-tested headlessly).
+#[must_use]
+fn animation_needs_frames(anim: Option<&CameraAnim>) -> bool {
+    anim.is_some_and(|anim| !anim.is_done())
+}
+
+/// Shared window options of [`run`] / [`run_with`].
+fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]),
+        ..eframe::NativeOptions::default()
+    }
+}
+
+/// Launches the FEMA GUI window (used by the `fema-gui` binary).
+///
+/// # Errors
+/// [`anyhow::Error`] when the native window cannot be created or run.
+pub fn run() -> anyhow::Result<()> {
+    run_with(None)
+}
+
+/// Launches the FEMA GUI window, optionally opening `case` at startup
+/// (used by `fema gui [case.toml]`, task M4-26; see also
+/// [`FemaApp::with_case`] for the load-error behaviour).
+///
+/// # Errors
+/// [`anyhow::Error`] when the native window cannot be created or run —
+/// typically no display on a headless server (the CLI maps this to a clean
+/// message suggesting `fema run`).
+pub fn run_with(case: Option<&Path>) -> anyhow::Result<()> {
+    let options = native_options();
+    eframe::run_native(
+        "FEMA",
+        options,
+        Box::new(move |_cc| {
+            let app = match case {
+                Some(path) => {
+                    let app = FemaApp::with_case(path);
+                    // A successful startup open persists the recent list here
+                    // (not inside `with_case`, which must stay side-effect-
+                    // free so tests never touch the user's real gui.toml).
+                    // A failed open must not leave an entry behind.
+                    if app.state.case_path.is_some() {
+                        persist_recent_files(&app.state);
+                    }
+                    app
+                }
+                None => FemaApp::new(),
+            };
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("FEMA GUI failed: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::blank_case;
+
+    /// Writes a valid case TOML into a tempdir and returns its path.
+    fn write_fixture_case(dir: &std::path::Path, name: &str) -> PathBuf {
+        let mut case = blank_case();
+        case.case.name = name.to_owned();
+        let text = case.to_toml_string().expect("fixture case must serialize");
+        let path = dir.join(format!("{name}.toml"));
+        std::fs::write(&path, text).expect("write fixture case");
+        path
+    }
+
+    #[test]
+    fn open_and_save_round_trip_in_tempdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_fixture_case(dir.path(), "bracket");
+
+        let mut state = AppState::for_tests();
+        state.dirty = true;
+        open_case(&mut state, &path).expect("fixture case must open");
+
+        assert_eq!(state.case.case.name, "bracket");
+        assert_eq!(state.case_path.as_deref(), Some(path.as_path()));
+        assert!(!state.dirty, "opening a file clears the dirty flag");
+        assert_eq!(
+            state.recent_files.first().expect("recent").as_path(),
+            path.as_path()
+        );
+        let version_after_open = state.scene_version;
+        assert!(version_after_open > 0, "opening bumps scene_version");
+
+        // Mutate and save; then reload from disk and compare.
+        state.case.case.description = Some("a bracket".to_owned());
+        state.dirty = true;
+        save_case_to(&mut state, &path).expect("saving must succeed");
+        assert!(!state.dirty, "saving clears the dirty flag");
+
+        let reloaded = fema_core::LoadedCase::load(&path).expect("reloading saved case");
+        assert_eq!(reloaded.case, state.case);
+        assert_eq!(reloaded.case.case.description.as_deref(), Some("a bracket"));
+    }
+
+    #[test]
+    fn open_case_error_mentions_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("broken.toml");
+        std::fs::write(&path, "this is not [valid toml").expect("write broken fixture");
+
+        let mut state = AppState::for_tests();
+        let err = open_case(&mut state, &path).expect_err("broken file must fail");
+        assert!(err.to_string().contains("broken.toml"), "message: {err}");
+        // The document is untouched: still the blank untitled case.
+        assert_eq!(state.case, blank_case());
+        assert!(state.case_path.is_none());
+        assert!(
+            state.recent_files.is_empty(),
+            "failed opens do not enter the recent list"
+        );
+    }
+
+    #[test]
+    fn open_case_replaces_derived_data_and_recent_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = write_fixture_case(dir.path(), "first");
+        let second = write_fixture_case(dir.path(), "second");
+
+        let mut state = AppState::for_tests();
+        open_case(&mut state, &first).expect("first open");
+        // Pretend a previous session left derived data behind.
+        state.dirty = true;
+        state.scene_version = 10;
+        open_case(&mut state, &second).expect("second open");
+        assert_eq!(state.case.case.name, "second");
+        assert!(!state.dirty);
+        assert_eq!(
+            state.recent_files,
+            vec![second.clone(), first.clone()],
+            "most recent first, both kept"
+        );
+    }
+
+    #[test]
+    fn save_case_to_reports_io_errors() {
+        let mut state = AppState::for_tests();
+        // A directory cannot be written as a file.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = save_case_to(&mut state, dir.path()).expect_err("saving to a dir must fail");
+        assert!(
+            err.to_string().contains("saving case file"),
+            "message: {err}"
+        );
+        assert!(!state.dirty && state.case_path.is_none(), "state unchanged");
+    }
+
+    /// Task M4-26: `FemaApp::with_case` with a broken case file must NOT
+    /// crash: the document stays empty and the error becomes a log line
+    /// ("load errors → dialog, not crash"). State-only test, no display.
+    #[test]
+    fn with_case_broken_file_starts_empty_with_a_log_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("broken.toml");
+        std::fs::write(&path, "this is not [valid toml").expect("write broken fixture");
+
+        let app = FemaApp::with_case(&path);
+        assert_eq!(app.state.case, blank_case(), "document stays empty");
+        assert!(app.state.case_path.is_none(), "no path is installed");
+        assert!(
+            !app.state
+                .recent_files
+                .iter()
+                .any(|p| p.ends_with("broken.toml")),
+            "failed opens do not enter the recent list"
+        );
+        let last = app.state.log.last().expect("the error must be logged");
+        assert_eq!(last.level, LogLevel::Error);
+        assert_eq!(last.source, "case");
+        assert!(
+            last.text.contains("broken.toml"),
+            "the message must name the file: {}",
+            last.text
+        );
+    }
+
+    /// Task M4-26: a valid startup case is opened like a regular `open`.
+    #[test]
+    fn with_case_valid_file_opens_the_document() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut case = blank_case();
+        case.case.name = "bracket".to_owned();
+        let path = dir.path().join("bracket.toml");
+        std::fs::write(&path, case.to_toml_string().expect("fixture case"))
+            .expect("write fixture case");
+
+        let app = FemaApp::with_case(&path);
+        assert_eq!(app.state.case.case.name, "bracket");
+        assert_eq!(app.state.case_path.as_deref(), Some(path.as_path()));
+        assert!(
+            app.state.recent_files.first().is_some_and(|p| p == &path),
+            "the startup case enters the recent list"
+        );
+    }
+
+    /// Task M4-26: an empty startup (`fema gui` without arguments) shows a
+    /// welcome hint in the log panel.
+    #[test]
+    fn fresh_app_logs_a_welcome_hint() {
+        let app = FemaApp::new();
+        let welcome = app
+            .state
+            .log
+            .iter()
+            .find(|line| line.source == "app" && line.level == LogLevel::Info);
+        assert!(
+            welcome.is_some_and(|line| line.text.contains("Ctrl+O")),
+            "the welcome hint must tell the user how to open a case"
+        );
+    }
+
+    /// S2 regression: a pending "Save anyway?" confirmation is retired by
+    /// **any** save attempt — a fix-then-Ctrl+S sequence (validation errors
+    /// resolved) must not leave the stale dialog open, whose "Save anyway"
+    /// button would re-save the document.
+    #[test]
+    fn save_attempt_retires_a_stale_save_confirm() {
+        use std::collections::BTreeMap;
+
+        use fema_testkit::cases::{steel, structural_case};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // With a case path set, validation checks the geometry file's
+        // existence relative to the case directory.
+        std::fs::write(dir.path().join("geometry.step"), "").expect("write geometry fixture");
+        // A structurally valid case (one inline material, no BCs/loads).
+        let case = structural_case(
+            "bracket",
+            BTreeMap::new(),
+            vec![steel(Vec::new())],
+            Vec::new(),
+            Vec::new(),
+        );
+        let path = dir.path().join("bracket.toml");
+        std::fs::write(&path, case.to_toml_string().expect("fixture case"))
+            .expect("write fixture case");
+        // Hermetic persistence: the save writes the recent list to the
+        // tempdir, never to the user's real ~/.config/fema/gui.toml.
+        let gui_config = dir.path().join("fema").join("gui.toml");
+
+        let mut app = FemaApp::with_case(&path);
+        app.state.gui_config_override = Some(gui_config.clone());
+        // A previously blocked save left the confirmation open.
+        app.state.save_confirm = Some(path.clone());
+
+        app.save_case_dialog();
+        assert!(
+            app.state.save_confirm.is_none(),
+            "the save attempt retires the stale confirmation"
+        );
+        assert!(!app.state.dirty, "the valid fixture case was saved");
+        assert!(
+            std::fs::read_to_string(&gui_config)
+                .expect("hermetic gui.toml written")
+                .contains("bracket"),
+            "the successful save persisted the recent list to the override path"
+        );
+    }
+
+    /// S2: a save blocked by validation errors must still open the
+    /// confirmation — the clearing at the top of [`FemaApp::save_case_dialog`]
+    /// must not break the "Save anyway?" flow.
+    #[test]
+    fn blocked_save_reopens_the_save_confirm() {
+        use std::collections::BTreeMap;
+
+        use fema_core::case::BcSpec;
+        use fema_testkit::cases::{steel, structural_case};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("geometry.step"), "").expect("write geometry fixture");
+        let case = structural_case(
+            "bracket",
+            BTreeMap::new(),
+            vec![steel(Vec::new())],
+            Vec::new(),
+            Vec::new(),
+        );
+        let path = dir.path().join("bracket.toml");
+        std::fs::write(&path, case.to_toml_string().expect("fixture case"))
+            .expect("write fixture case");
+
+        let mut app = FemaApp::with_case(&path);
+        // A validation error: a BC naming a group that does not exist.
+        app.state.case.bcs.push(BcSpec::Fixed {
+            group: "nope".to_owned(),
+        });
+
+        app.save_case_dialog();
+        assert_eq!(
+            app.state.save_confirm.as_deref(),
+            Some(path.as_path()),
+            "a blocked save offers 'Save anyway?'"
+        );
+    }
+
+    /// M4-04 (refactored by M4-05): the scene is rebuilt + uploaded only
+    /// when `scene_version` changes or the selection changes (which bumps
+    /// `scene_version` once); unchanged frames reuse the cached scene and
+    /// skip the upload. A **hover** change is no longer a scene change —
+    /// it must not bump `scene_version` nor re-upload; the hovered face is
+    /// highlighted by the renderer's overlay instead. The CPU `FacePicker`
+    /// is rebuilt only on scene rebuilds. Pure CPU: `Viewport::upload`
+    /// without a renderer only queues the scene.
+    #[test]
+    fn update_scene_rebuilds_on_version_and_selection_changes_only() {
+        use fema_testkit::box_mesh::{self, BoxMeshSpec};
+
+        let mesh = std::sync::Arc::new(box_mesh::box_mesh(&BoxMeshSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            divisions: [1, 1, 1],
+        }));
+        let mut state = AppState {
+            mesh: Some(mesh),
+            ..AppState::for_tests()
+        };
+        state.scene_version = 5;
+        state.touch_scene();
+
+        let mut viewport = crate::render::Viewport::new();
+        let mut scene = SceneState::default();
+
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(viewport.uploads(), 1, "first build uploads");
+        assert!(scene.built.is_some());
+        assert!(!scene.built.as_ref().expect("built").1.indices.is_empty());
+        let picker = scene.picker.as_ref().expect("picker built with the scene");
+        assert!(!picker.is_empty());
+
+        // Same version + selection: no rebuild (cached), no upload.
+        let cached = scene.built.clone();
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(viewport.uploads(), 1, "unchanged frame skips the upload");
+        assert_eq!(scene.built, cached, "the cached scene is reused");
+
+        // Selection change: one bump, one rebuild, one upload.
+        state.selection.faces.insert(1);
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(state.scene_version, 7, "selection change bumps once");
+        assert_eq!(viewport.uploads(), 2);
+        assert_ne!(scene.built, cached);
+
+        // Same selection again: no further bump or upload.
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(state.scene_version, 7);
+        assert_eq!(viewport.uploads(), 2);
+
+        // M4-05 policy: a hover change is NOT a scene change — no bump, no
+        // upload, and the baked scene colors stay hover-neutral.
+        state.selection.hovered_face = Some(2);
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(
+            state.scene_version, 7,
+            "a hover change must not bump scene_version"
+        );
+        assert_eq!(viewport.uploads(), 2, "a hover change must not re-upload");
+        let built = &scene.built.as_ref().expect("built").1;
+        let hover_neutral = crate::scene::finish_scene(
+            &scene.base.as_ref().expect("base cached").base,
+            &Selection {
+                faces: state.selection.faces.clone(),
+                hovered_face: Some(2),
+            },
+            &state.case.groups,
+        );
+        assert_eq!(
+            built.colors, hover_neutral.colors,
+            "the baked scene must stay hover-neutral (the overlay handles hover)"
+        );
+    }
+
+    /// M4-18: contour rendering builds from the results skin; range and
+    /// field changes take the fast color-only path (no full scene upload).
+    #[test]
+    fn contour_changes_use_the_fast_color_path() {
+        use fema_core::case::AnalysisKind;
+        use fema_post::results::{Field, Location, ResultMesh, ResultSet, ResultStep};
+        use fema_post::summary::{StaticSummary, Summary};
+        use fema_post::viz::extract_skin;
+        use fema_testkit::box_mesh::{self, BoxMeshSpec};
+
+        let mesh = Arc::new(box_mesh::box_mesh(&BoxMeshSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            divisions: [1, 1, 1],
+        }));
+        let von_mises: Vec<f64> = mesh.nodes.iter().map(|p| 100.0 * p[0]).collect();
+        let safety: Vec<f64> = mesh.nodes.iter().map(|p| 2.0 + p[1]).collect();
+        let skin = Arc::new(extract_skin(&mesh));
+        let result_set = ResultSet {
+            analysis: AnalysisKind::StructuralStatic,
+            mesh: ResultMesh::Tet10(Arc::clone(&mesh)),
+            steps: vec![ResultStep {
+                id: "static".to_owned(),
+                label: "static".to_owned(),
+                time: None,
+                frequency_hz: None,
+                fields: vec![
+                    Field::scalar(fema_post::names::VON_MISES, Location::Node, von_mises),
+                    Field::scalar(fema_post::names::SAFETY_FACTOR, Location::Node, safety),
+                ],
+            }],
+            summary: Summary::StructuralStatic(StaticSummary::default()),
+        };
+        let mut state = AppState {
+            mesh: Some(Arc::clone(&mesh)),
+            results: Some(crate::state::LoadedResults {
+                dir: PathBuf::from("/unused"),
+                set: Arc::new(result_set),
+                skin: Arc::clone(&skin),
+                step: 0,
+            }),
+            ..AppState::for_tests()
+        };
+        state.view.display = DisplayMode::Result;
+        state.view.contour.field = Some(fema_post::names::VON_MISES.to_owned());
+        state.view.contour.auto_range = true;
+        state.scene_version = 1;
+        state.touch_scene();
+
+        let mut viewport = crate::render::Viewport::new();
+        let mut scene = SceneState::default();
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(viewport.uploads(), 1, "initial result scene upload");
+        assert_eq!(viewport.color_updates(), 0);
+        let built = scene.built.as_ref().expect("built scene").1.clone();
+        let vertex_colors =
+            crate::panels::results::active_contour_colors(&state).expect("active contour");
+        let expected =
+            crate::scene::contour_scene_colors(&skin, &vertex_colors, &state.selection.faces);
+        assert_eq!(built.colors, expected);
+        assert!(built.colors.iter().any(|&c| c[0] > 0.0));
+
+        // Range change: color-only fast path (no scene upload/version bump).
+        let colors_before = built.colors.clone();
+        state.view.contour.auto_range = false;
+        state.view.contour.min = 0.0;
+        state.view.contour.max = 50.0;
+        let version_before = state.scene_version;
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(
+            viewport.uploads(),
+            1,
+            "no full scene upload for color update"
+        );
+        assert_eq!(viewport.color_updates(), 1);
+        assert_eq!(state.scene_version, version_before);
+        let built = scene.built.as_ref().expect("built scene").1.clone();
+        let vertex_colors =
+            crate::panels::results::active_contour_colors(&state).expect("active contour");
+        let expected =
+            crate::scene::contour_scene_colors(&skin, &vertex_colors, &state.selection.faces);
+        assert_eq!(built.colors, expected);
+        assert_ne!(
+            built.colors, colors_before,
+            "range change recolors the scene"
+        );
+
+        // Field selection bumps scene_version via M4-17, but still takes the
+        // fast color path because the geometry source is unchanged.
+        crate::results_view::select_field(&mut state, fema_post::names::SAFETY_FACTOR);
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(
+            viewport.uploads(),
+            1,
+            "field change does not re-upload geometry"
+        );
+        assert_eq!(viewport.color_updates(), 2);
+        let built = scene.built.as_ref().expect("built scene");
+        assert_eq!(
+            built.0, state.scene_version,
+            "fast path records the externally bumped version"
+        );
+        // The following frame calls viewport.upload with the bumped version;
+        // the tracker recorded it during the color update, so geometry is
+        // still not re-uploaded.
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(viewport.uploads(), 1, "next frame skips the full upload");
+        assert_eq!(viewport.color_updates(), 2);
+    }
+
+    /// M4-05: the hover target policy — a hovered face is highlighted only
+    /// when it exists in the built scene and is not selected; anything else
+    /// clears the overlay.
+    #[test]
+    fn hover_target_skips_selected_and_unknown_faces() {
+        use fema_testkit::box_mesh::{self, BoxMeshSpec};
+
+        let mesh = std::sync::Arc::new(box_mesh::box_mesh(&BoxMeshSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            divisions: [1, 1, 1],
+        }));
+        let mut state = AppState {
+            mesh: Some(mesh),
+            ..AppState::for_tests()
+        };
+        let mut scene = SceneState::default();
+        let mut viewport = crate::render::Viewport::new();
+        state.scene_version = 1;
+        state.touch_scene();
+        update_scene(&mut state, &mut viewport, &mut scene);
+        let data = scene.built.as_ref().map(|(_, data)| data);
+        assert!(data.is_some_and(|d| !d.face_ranges.is_empty()));
+
+        // A face present in the scene (any range key).
+        let known = *data
+            .and_then(|d| d.face_ranges.keys().next())
+            .expect("the box skin has faces");
+
+        state.selection.hovered_face = Some(known);
+        assert_eq!(hover_target(&state, data), Some(known), "plain hover");
+
+        // Hovered *and* selected: the selection color must win, so no overlay.
+        state.selection.faces.insert(known);
+        assert_eq!(hover_target(&state, data), None, "selected face: no hover");
+
+        // A face the scene does not know (not part of the skin).
+        state.selection.faces.clear();
+        state.selection.hovered_face = Some(u32::MAX);
+        assert_eq!(hover_target(&state, data), None, "unknown face: no hover");
+
+        // No hover at all.
+        state.selection.hovered_face = None;
+        assert_eq!(hover_target(&state, data), None);
+
+        // Without a built scene nothing can be highlighted.
+        state.selection.hovered_face = Some(known);
+        assert_eq!(hover_target(&state, None), None);
+    }
+
+    /// M4-05: `update_hover` pushes the overlay into the viewport keyed by
+    /// `(scene_version, face)`; unchanged hover state is idempotent and a
+    /// scene rebuild re-derives the overlay even for the same face id.
+    #[test]
+    fn update_hover_is_idempotent_and_refreshes_after_a_rebuild() {
+        use fema_testkit::box_mesh::{self, BoxMeshSpec};
+
+        let mesh = std::sync::Arc::new(box_mesh::box_mesh(&BoxMeshSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            divisions: [1, 1, 1],
+        }));
+        let mut state = AppState {
+            mesh: Some(mesh),
+            ..AppState::for_tests()
+        };
+        let mut scene = SceneState::default();
+        let mut viewport = crate::render::Viewport::new();
+        state.scene_version = 1;
+        state.touch_scene();
+        update_scene(&mut state, &mut viewport, &mut scene);
+
+        let known = *scene
+            .built
+            .as_ref()
+            .and_then(|(_, d)| d.face_ranges.keys().next())
+            .expect("the box skin has faces");
+        state.selection.hovered_face = Some(known);
+        update_hover(&state, &mut viewport, &scene);
+        assert_eq!(viewport.hover_face(), Some(known));
+
+        // Same hover again: the tracked state is unchanged.
+        update_hover(&state, &mut viewport, &scene);
+        assert_eq!(viewport.hover_face(), Some(known));
+
+        // Clearing the hover clears the overlay.
+        state.selection.hovered_face = None;
+        update_hover(&state, &mut viewport, &scene);
+        assert_eq!(viewport.hover_face(), None);
+
+        // The same face after a scene rebuild (new version) re-uploads the
+        // overlay (its geometry may have changed with the scene).
+        state.scene_version = 2;
+        state.touch_scene();
+        update_scene(&mut state, &mut viewport, &mut scene);
+        state.selection.hovered_face = Some(known);
+        update_hover(&state, &mut viewport, &scene);
+        assert_eq!(viewport.hover_face(), Some(known));
+    }
+
+    /// W8-11: the mesh-identity base (skin + normals + edge lines) is cached
+    /// across scene rebuilds — selection/hover changes reuse it, replacing
+    /// the mesh with a different `Arc` recomputes it.
+    #[test]
+    fn update_scene_caches_the_base_by_mesh_identity() {
+        use fema_testkit::box_mesh::{self, BoxMeshSpec};
+
+        let spec = BoxMeshSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            divisions: [1, 1, 1],
+        };
+        let mesh = Arc::new(box_mesh::box_mesh(&spec));
+        let mut state = AppState {
+            mesh: Some(Arc::clone(&mesh)),
+            ..AppState::for_tests()
+        };
+        state.scene_version = 5;
+        state.touch_scene();
+
+        let mut viewport = crate::render::Viewport::new();
+        let mut scene = SceneState::default();
+
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert!(scene.base.is_some(), "the first build fills the base cache");
+
+        // Selection change: the rebuild keeps the cached base.
+        state.selection.faces.insert(1);
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert!(
+            scene
+                .base
+                .as_ref()
+                .is_some_and(|cached| cached.matches(Some(&mesh), None, None)),
+            "the cached base still matches the same mesh Arc"
+        );
+
+        // A fresh Arc with identical shape is a *different* mesh: the cache
+        // is keyed by identity, so it is recomputed.
+        let replacement = Arc::new(box_mesh::box_mesh(&spec));
+        state.mesh = Some(Arc::clone(&replacement));
+        state.touch_scene();
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert!(
+            !scene
+                .base
+                .as_ref()
+                .is_some_and(|cached| cached.matches(Some(&mesh), None, None)),
+            "the old mesh identity no longer matches"
+        );
+        assert!(
+            scene.base.as_ref().is_some_and(|cached| cached.matches(
+                Some(&replacement),
+                None,
+                None
+            )),
+            "the cache is keyed to the new mesh Arc"
+        );
+    }
+
+    /// M4-04: without a mesh/geometry the scene stays the empty scene
+    /// (M4-03's background-only viewport behaviour).
+    #[test]
+    fn update_scene_without_sources_uploads_the_empty_scene() {
+        let mut state = AppState {
+            ..AppState::for_tests()
+        };
+        state.touch_scene();
+        let mut viewport = crate::render::Viewport::new();
+        let mut scene = SceneState::default();
+
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(viewport.uploads(), 1);
+        assert_eq!(
+            scene.built.as_ref().expect("built").1,
+            crate::render::SceneData::empty()
+        );
+    }
+
+    /// S3: the repaint gate must be active exactly while an animation is in
+    /// flight (egui only repaints on interaction, so without it a still mouse
+    /// freezes the camera mid-flight).
+    #[test]
+    fn repaint_is_requested_only_while_an_animating() {
+        let anim = crate::viewcube::CameraAnim::new(
+            crate::camera::Camera::default(),
+            crate::camera::Camera::default(),
+        );
+        assert!(
+            animation_needs_frames(Some(&anim)),
+            "a fresh animation still needs frames"
+        );
+        assert!(
+            !animation_needs_frames(None),
+            "without an animation no repaint is requested"
+        );
+        let mut done = anim;
+        done.advance(crate::viewcube::ANIM_DURATION);
+        assert!(
+            !animation_needs_frames(Some(&done)),
+            "a finished animation stops requesting frames"
+        );
+    }
+
+    /// S4 regression: [`FemaApp::with_case`] must be side-effect-free — a
+    /// valid startup case enters the in-memory recent list but must NOT be
+    /// persisted to the user's real `~/.config/fema/gui.toml` (persistence
+    /// happens in [`run_with`], the save paths and on exit).
+    #[test]
+    fn with_case_does_not_persist_the_recent_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_fixture_case(dir.path(), "bracket");
+
+        // Read-only snapshot of the user's real config (if it exists): the
+        // test must leave it byte-for-byte unchanged.
+        let real = crate::state::gui_config_path();
+        let before = real
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+
+        let app = FemaApp::with_case(&path);
+        let after = real
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+
+        assert_eq!(before, after, "with_case must not write the GUI config");
+        assert_eq!(
+            app.state.case_path.as_deref(),
+            Some(path.as_path()),
+            "the case was opened in memory"
+        );
+    }
+
+    /// W10-4: the overlay key includes result-set/skin identity, so reloading
+    /// results into the same directory (fresh `Arc`s) invalidates the cached
+    /// glyph/streamline GPU overlay key.
+    #[test]
+    fn overlay_key_changes_when_results_identity_changes() {
+        use fema_core::case::AnalysisKind;
+        use fema_post::results::{ResultMesh, ResultSet};
+        use fema_post::summary::{StaticSummary, Summary};
+        use fema_post::viz::extract_skin;
+        use fema_testkit::box_mesh::{self, BoxMeshSpec};
+
+        let mesh = Arc::new(box_mesh::box_mesh(&BoxMeshSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            divisions: [1, 1, 1],
+        }));
+        let skin = extract_skin(&mesh);
+        let make_results = || crate::state::LoadedResults {
+            dir: PathBuf::from("/same.results"),
+            set: Arc::new(ResultSet {
+                analysis: AnalysisKind::StructuralStatic,
+                mesh: ResultMesh::Tet10(Arc::clone(&mesh)),
+                steps: Vec::new(),
+                summary: Summary::StructuralStatic(StaticSummary::default()),
+            }),
+            skin: Arc::new(skin.clone()),
+            step: 0,
+        };
+        let mut state = AppState::for_tests();
+        state.results = Some(make_results());
+        let first = overlay_key(&state);
+        assert_eq!(first, overlay_key(&state), "stable for an unchanged state");
+
+        // Re-running into the same results directory installs fresh Arcs with
+        // the same dir/step/settings; the overlay key must still change.
+        state.results = Some(make_results());
+        let second = overlay_key(&state);
+        assert_ne!(
+            first, second,
+            "fresh result/skin identity must invalidate the overlay key"
+        );
+
+        if let Some(results) = state.results.as_mut() {
+            results.dir = PathBuf::from("/other.results");
+        }
+        assert_ne!(overlay_key(&state), second);
+    }
+
+    /// M4-19: while mode animation is active the scene rebuilds each frame
+    /// with the changed phase; toggling `animate` off returns to the static
+    /// deformed shape once, after which time changes no longer bump
+    /// `scene_version` (the repaint loop stops).
+    #[test]
+    fn mode_animation_rebuilds_each_frame_and_stops_when_toggled_off() {
+        use fema_core::case::AnalysisKind;
+        use fema_post::results::{Field, Location, ResultMesh, ResultSet, ResultStep};
+        use fema_post::summary::{StaticSummary, Summary};
+        use fema_post::viz::extract_skin;
+        use fema_testkit::box_mesh::{self, BoxMeshSpec};
+
+        let mesh = Arc::new(box_mesh::box_mesh(&BoxMeshSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            divisions: [1, 1, 1],
+        }));
+        let skin = Arc::new(extract_skin(&mesh));
+        let field = Field::vector(
+            fema_post::names::MODE_SHAPE,
+            Location::Node,
+            &vec![[0.1, 0.0, 0.0]; mesh.n_nodes()],
+        );
+        let result_set = ResultSet {
+            analysis: AnalysisKind::StructuralModal,
+            mesh: ResultMesh::Tet10(Arc::clone(&mesh)),
+            steps: vec![ResultStep {
+                id: "mode_001".to_owned(),
+                label: "Mode 1".to_owned(),
+                time: None,
+                frequency_hz: Some(10.0),
+                fields: vec![field],
+            }],
+            summary: Summary::StructuralStatic(StaticSummary::default()),
+        };
+        let mut state = AppState {
+            mesh: Some(mesh),
+            results: Some(crate::state::LoadedResults {
+                dir: PathBuf::from("/unused-modal"),
+                set: Arc::new(result_set),
+                skin,
+                step: 0,
+            }),
+            ..AppState::for_tests()
+        };
+        state.view.display = DisplayMode::Result;
+        state.view.deform_scale = 1.0;
+        state.view.animate = true;
+        state.view.animate_hz = 1.0;
+        state.scene_version = 1;
+        state.touch_scene();
+
+        let mut viewport = crate::render::Viewport::new();
+        let mut scene = SceneState::default();
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.0);
+        let version_start = state.scene_version;
+        let uploads_start = viewport.uploads();
+        assert!(crate::panels::results::deformation_animation_active(&state));
+
+        // Quarter period later the sine phase changes: one bump + upload.
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.25);
+        assert_eq!(state.scene_version, version_start + 1);
+        assert_eq!(viewport.uploads(), uploads_start + 1);
+
+        // Toggle animate off: one rebuild to the static shape, then stable.
+        state.view.animate = false;
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.5);
+        assert!(!crate::panels::results::deformation_animation_active(
+            &state
+        ));
+        let version_static = state.scene_version;
+        let uploads_static = viewport.uploads();
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.75);
+        assert_eq!(
+            state.scene_version, version_static,
+            "no animation repaint/bump after toggling off"
+        );
+        assert_eq!(viewport.uploads(), uploads_static);
+    }
+}

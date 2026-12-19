@@ -1,0 +1,12 @@
+# Drag and lift coefficients:
+# CofR       : (0.5 0.5 0.5)
+# dragDir    : (1 0 0)
+# liftDir    : (0 0 1)
+# pitchAxis  : (0 1 0)
+# rho        : 1.2
+# Aref       : 0.1
+# lRef       : 1
+# magUInf    : 10
+# Time        Cd         Cd(f)      Cd(r)      Cl         Cl(f)      Cl(r)      CmPitch    CmRoll     CmYaw      Cs         Cs(f)      Cs(r)
+0.001         0.01234    0.012      0.00034    -0.00123   -0.001     -0.00023   1.2e-05    -3e-06     4e-06      0          0          0
+0.002         0.02468    0.024      0.00068    -0.00246   -0.002     -0.00046   2.4e-05    -6e-06     8e-06      0          0          0

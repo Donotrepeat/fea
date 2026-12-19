@@ -10,4 +10,7 @@ pub mod skin;
 pub mod slice;
 
 pub use colormap::{ColorScale, Colormap};
-pub use skin::{SkinMesh, extract_skin};
+pub use skin::{
+    NO_PARENT_TET, SkinMesh, extract_skin, remap_skin_to_internal_points, skin_from_unstructured,
+};
+pub use slice::{Plane, SliceMesh, slice_tet10, slice_unstructured};

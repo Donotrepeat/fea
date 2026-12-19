@@ -1,0 +1,10 @@
+---
+source: crates/fema-report/src/raster.rs
+expression: "sample_grid(&images[0].png, 10, 6)"
+---
+ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff
+ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff
+dc9c2f dc9c2f ffffff fe9b2d a91601 ffffff fe932a 9b0f01 ffffff ffffff
+cdb832 bcc82e ffffff 79fe59 fbb637 ffffff 84ff51 fea933 ffffff ffffff
+ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff
+ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff ffffff

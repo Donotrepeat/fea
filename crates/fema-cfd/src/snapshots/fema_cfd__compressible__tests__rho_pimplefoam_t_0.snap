@@ -1,0 +1,47 @@
+---
+source: crates/fema-cfd/src/compressible.rs
+expression: "rendered(\"0/T\", field(&files, \"0/T\"))"
+---
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  v2312                                 |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       volScalarField;
+    location    "0";
+    object      T;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+dimensions [0 0 0 1 0 0 0];
+internalField uniform 310;
+boundaryField
+{
+    background
+    {
+        type zeroGradient;
+    }
+    inlet_face
+    {
+        type fixedValue;
+        value uniform 310;
+    }
+    outlet_face
+    {
+        type inletOutlet;
+        inletValue uniform 310;
+        value uniform 310;
+    }
+    walls
+    {
+        type zeroGradient;
+    }
+}
+
+// ************************************************************************* //

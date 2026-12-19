@@ -3,6 +3,13 @@ name: CI
 on:
   push:
   pull_request:
+  # Heavy / external-tool jobs (gmsh, validation, calculix, elmer, openfoam)
+  # run nightly or on demand per README decision D18; fast jobs still run on push and
+  # pull_request (M2-25's "PR path filter" wording is superseded by D18's
+  # nightly/on-demand rule for all heavy external-tool jobs).
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
 
 jobs:
   fmt:
@@ -45,6 +52,19 @@ jobs:
             libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
       - run: cargo test --workspace
 
+  headless:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build headless CLI (no default features, no GUI/PDF)
+        run: cargo build -p fema-cli --no-default-features
+      - name: Test headless CLI suites
+        run: |
+          cargo test -p fema-cli --no-default-features \
+            --test cli_run --test cli_report
+
   build-release:
     runs-on: ubuntu-latest
     steps:
@@ -59,4 +79,189 @@ jobs:
             libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
       - run: cargo build --workspace --release
 
-# external-tool jobs: see tasks M1-36, M2-25, M3-21, M5-22
+  gmsh:
+    # Heavy external-tool job: nightly schedule or manual workflow_dispatch only (D18).
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gmsh and GUI system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            gmsh \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      - name: Show gmsh version
+        run: gmsh --version
+      - name: Test gmsh-gated suites (release)
+        run: |
+          cargo test --release \
+            -p fema-geometry -p fema-mesh -p fema-pipeline -p fema-cli -p fema-validation \
+            --features fema-geometry/test-gmsh,fema-mesh/test-gmsh,fema-pipeline/test-gmsh,fema-cli/test-gmsh,fema-validation/test-gmsh
+
+  validation:
+    # Heavy release benchmark job: nightly schedule or manual workflow_dispatch only (D18).
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run validation benchmarks (release)
+        run: cargo test --release -p fema-validation
+
+  calculix:
+    # Heavy external-tool job: nightly schedule or manual workflow_dispatch only (D18).
+    # M2-25: CalculiX cross-checks, including the plate-with-hole case gated by
+    # both test-calculix and test-gmsh (so gmsh is installed too). A cross-check
+    # regression blocks merge (continue-on-error: false).
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install CalculiX and gmsh
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            calculix-ccx gmsh
+      - name: Show ccx version
+        # --version is the documented M2-25 probe; ccx's native version flag is
+        # -v (also used by ToolPaths::version), so fall back to it if needed.
+        run: (ccx --version || ccx -v) 2>&1
+      - name: Test CalculiX cross-checks (release)
+        run: cargo test --release -p fema-validation --features test-calculix,test-gmsh
+
+  elmer:
+    # Heavy external-tool job: nightly schedule or manual workflow_dispatch only (D18).
+    # M3-21/D18 prefer the elmerfem/elmerfem Docker container, but that Docker Hub
+    # repository does not exist (HTTP 404 as of Dec 2026). Per M3-21's fallback we
+    # use the official Elmer CSC stable Ubuntu PPA instead (not the nightly PPA):
+    #   ppa:elmer-csc-ubuntu/elmer-csc-ppa
+    # which publishes elmerfem-csc 9.0 for Ubuntu 24.04 (noble) with
+    # /usr/bin/ElmerSolver on PATH. Ubuntu is pinned to 24.04 to match the PPA series.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Elmer (official Elmer CSC PPA)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            software-properties-common ca-certificates
+          sudo add-apt-repository --yes ppa:elmer-csc-ubuntu/elmer-csc-ppa
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes elmerfem-csc
+      - name: Show ElmerSolver version
+        run: ElmerSolver --version
+      - name: Test Elmer cross-checks (release)
+        run: cargo test --release -p fema-validation --features test-elmer
+
+  openfoam:
+    # Heavy external-tool job: nightly schedule or manual workflow_dispatch only (D18).
+    # M5-22: CFD benchmarks via the `opencfd/openfoam-default` Docker image
+    # (decision D18), ESI/OpenCFD flavour matching D10. The Docker Hub tag is
+    # pinned to `2312` (no `v` prefix on Docker Hub): the D10 recommended
+    # minimum v2312, matching the committed v2312 fixtures/snapshots.
+    # The image is Ubuntu 22.04 with OpenFOAM v2312 and OpenMPI 4.1.2, but
+    # without git, curl or rustup; the job installs them before building.
+    # Container jobs run as root and do not run the image entrypoint, so
+    # OpenFOAM is not sourced automatically: FEMA_OPENFOAM_BASHRC points at
+    # the image's etc/bashrc, which fema-cfd sources for every command.
+    # Both benchmarks run serially (`processes = 1`); if a future run uses
+    # parallel solvers, OpenMPI refuses to run as root unless
+    # `--allow-run-as-root` (or the equivalent OMPI_ALLOW_RUN_AS_ROOT*
+    # environment variables set below) is given. See fema-cfd's D10 runner
+    # notes. M5-22 suggests optionally splitting a fast unit-cube smoke job on
+    # PRs, but D18 keeps all heavy external-tool jobs nightly/on-demand (a
+    # path-filtered PR variant would filter on fema-cfd/** and
+    # fema-validation/**).
+    # Manual rustup/cache setup (instead of the dtolnay/rust-toolchain and
+    # Swatinem/rust-cache actions used by the host jobs) is intentional: this
+    # minimal image has no git/curl/rustup and runs as root with an ephemeral
+    # container HOME, so the job installs prerequisites itself, pins
+    # CARGO_HOME/RUSTUP_HOME under /usr/local for stable paths, and caches the
+    # exact Cargo.lock-keyed registry/git/target directories with
+    # actions/cache@v4. Only the minimal stable toolchain is installed (no
+    # rustfmt/clippy; this job runs tests only).
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: false
+    container:
+      image: opencfd/openfoam-default:2312
+    env:
+      FEMA_OPENFOAM_BASHRC: /usr/lib/openfoam/openfoam2312/etc/bashrc
+      # OpenMPI as root (equivalent of `mpirun --allow-run-as-root`); the
+      # M5-20/M5-21 benchmarks themselves are serial (processes = 1).
+      OMPI_ALLOW_RUN_AS_ROOT: '1'
+      OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: '1'
+      # Fixed Cargo/rustup paths avoid the container HOME (`/github/home`) and
+      # keep the actions/cache paths below stable.
+      CARGO_HOME: /usr/local/cargo
+      RUSTUP_HOME: /usr/local/rustup
+    steps:
+      - name: Install container prerequisites
+        # The OpenFOAM image lacks git (for actions/checkout) and curl (for
+        # rustup); build-essential provides the C linker for Rust crates.
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends --yes \
+            build-essential ca-certificates curl git
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain (rustup)
+        # Download and execute rustup-init instead of `curl ... | sh`: a
+        # container step's default shell is `sh -e` (no pipefail), so a curl
+        # failure in a pipeline could be masked by the downstream `sh`.
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable
+          rm -f /tmp/rustup-init.sh
+          echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
+          mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git"
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target
+          key: ${{ runner.os }}-openfoam-2312-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-openfoam-2312-cargo-
+      - name: Show blockMesh help (OpenFOAM probe)
+        # Run inside a plain `bash -c` without `-e` like fema-cfd's
+        # bash_with_env: the OpenFOAM bashrc has helpers that return 1
+        # internally, which trips errexit (the container step default is
+        # `sh -e`) if sourced directly in the job shell.
+        run: |
+          bash -c 'source "$FEMA_OPENFOAM_BASHRC" && blockMesh -help'
+          bash -c 'source "$FEMA_OPENFOAM_BASHRC" && echo "WM_PROJECT_VERSION=${WM_PROJECT_VERSION:-unknown}" && mpirun --version'
+      - name: Test OpenFOAM CFD benchmarks (release)
+        # -- --nocapture keeps the M5-20/M5-21 diagnostic tables and report
+        # paths visible in the CI log. Enable `test-openfoam` in every owning
+        # crate: fema-cfd unit tests, fema-pipeline tests/pipeline_cfd,
+        # fema-cli tests/cfd and fema-validation cfd_pipe/cfd_sphere.
+        # fema-cli is run separately with --no-default-features so this
+        # container does not build fema-gui (needs GUI system libraries) or
+        # the Typst PDF stack; its CFD tests only request HTML reports.
+        run: |
+          cargo test --release \
+            -p fema-cfd -p fema-pipeline -p fema-validation \
+            --features fema-cfd/test-openfoam,fema-pipeline/test-openfoam,fema-validation/test-openfoam \
+            -- --nocapture
+          cargo test --release -p fema-cli --no-default-features \
+            --features test-openfoam --test cfd -- --nocapture
