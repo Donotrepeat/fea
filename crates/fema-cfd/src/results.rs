@@ -169,7 +169,7 @@ pub fn import_results(
             if volume.as_ref().is_none_or(|(best, _)| key > *best) {
                 volume = Some((key, vtk));
             }
-        } else if let Some(name) = patch_name(path) {
+        } else if let Some(name) = patch_name(path, &plan_patch_names) {
             if !plan_patch_names.contains(name.as_str()) {
                 debug!(patch = %name, file = %path.display(), "patch file not referenced by the plan; ignored");
                 continue;
@@ -297,12 +297,45 @@ fn selection_key(path: &Path) -> (SystemTime, PathBuf) {
     (mtime, path.to_path_buf())
 }
 
-/// The patch name of a patch VTK file (its file stem, task M5-13).
-fn patch_name(path: &Path) -> Option<String> {
-    path.file_stem()
+/// The patch name of a patch VTK file, resolved against the plan's patch
+/// names.
+///
+/// Real `foamToVTK -legacy` writes each patch as
+/// `VTK/<patch>/<patch>_<time>.vtk` (the volume as `VTK/<case>_<time>.vtk`),
+/// so the file stem alone is `<patch>_<time>`, never the patch name. The
+/// parent directory is authoritative when it names a planned patch; the
+/// bare stem and the stem with a trailing `_<time>` suffix stripped cover
+/// flat and hand-edited layouts. A stem that matches no planned patch is
+/// returned as-is so the caller can drop it with a useful `debug!` message.
+fn patch_name(path: &Path, plan_patch_names: &BTreeSet<&str>) -> Option<String> {
+    let stem = path
+        .file_stem()
         .and_then(std::ffi::OsStr::to_str)
-        .filter(|stem| !stem.is_empty())
-        .map(str::to_owned)
+        .filter(|stem| !stem.is_empty())?;
+    // Authoritative form: VTK/<patch>/<patch>_<time>.vtk.
+    if let Some(parent) = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        && !parent.is_empty()
+        && plan_patch_names.contains(parent)
+        && (stem == parent || stem.starts_with(&format!("{parent}_")))
+    {
+        return Some(parent.to_owned());
+    }
+    // Flat layout: the stem is the patch name.
+    if plan_patch_names.contains(stem) {
+        return Some(stem.to_owned());
+    }
+    // Stem with a trailing `_<time>` suffix stripped.
+    if let Some((head, tail)) = stem.rsplit_once('_')
+        && !head.is_empty()
+        && tail.parse::<f64>().is_ok()
+        && plan_patch_names.contains(head)
+    {
+        return Some(head.to_owned());
+    }
+    Some(stem.to_owned())
 }
 
 /// Finds the newest file with exactly `name` under the run directory.

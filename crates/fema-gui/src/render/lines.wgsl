@@ -24,8 +24,9 @@ struct LineOut {
 fn vs_main(@location(0) position: vec3<f32>) -> LineOut {
     let to_eye = uniforms.eye.xyz - position;
     let distance = length(to_eye);
-    // Push toward the eye by 0.05% of the eye distance (0 when degenerate).
-    let offset = select(vec3<f32>(0.0), to_eye * 5.0e-4 / distance, distance > 0.0);
+    // Push toward the eye by 0.05% of the eye distance (0 when degenerate):
+    // `to_eye` has length `distance`, so `to_eye * 5.0e-4` scales with it.
+    let offset = select(vec3<f32>(0.0), to_eye * 5.0e-4, distance > 0.0);
 
     var out: LineOut;
     out.position = uniforms.view_proj * vec4<f32>(position + offset, 1.0);
@@ -55,7 +56,8 @@ struct ColoredLineOut {
 fn vs_colored(in: ColoredLineIn) -> ColoredLineOut {
     let to_eye = uniforms.eye.xyz - in.position;
     let distance = length(to_eye);
-    let offset = select(vec3<f32>(0.0), to_eye * 5.0e-4 / distance, distance > 0.0);
+    // Same depth-proportional bias as `vs_main` (0.05% of the eye distance).
+    let offset = select(vec3<f32>(0.0), to_eye * 5.0e-4, distance > 0.0);
 
     var out: ColoredLineOut;
     out.position = uniforms.view_proj * vec4<f32>(in.position + offset, 1.0);

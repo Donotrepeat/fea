@@ -17,16 +17,17 @@ pub use glyphs::{
 pub mod jobs;
 pub use jobs::{
     JobEvent, JobKind, JobOutput, JobResult, JobState, MAX_JOB_RESIDUALS, ResidualHistoryEntry,
-    ResidualPoint, apply_event, poll, start,
+    ResidualPoint, apply_event, poll, start, start_report_image,
 };
 
 pub mod panels;
 pub use panels::analysis::{
     add_cfd_section, apply_every_n, default_cfd_spec, default_fluid_properties, expand_every_n,
-    inapplicable_entries, panel_diagnostics, set_cfd_background_size, set_cfd_domain, set_cfd_flow,
-    set_cfd_fluid, set_cfd_fluid_properties, set_cfd_layers, set_cfd_location_in_mesh,
-    set_cfd_surface_level, set_cfd_turbulence, set_modal_fields, set_modal_free_free,
-    set_output_times, set_processes, set_threads, set_transient_fields, switch_analysis_kind,
+    inapplicable_entries, panel_diagnostics, report_run_blocker, set_cfd_background_size,
+    set_cfd_domain, set_cfd_flow, set_cfd_fluid, set_cfd_fluid_properties, set_cfd_layers,
+    set_cfd_location_in_mesh, set_cfd_surface_level, set_cfd_turbulence, set_modal_fields,
+    set_modal_free_free, set_output_times, set_processes, set_threads, set_transient_fields,
+    solve_run_blocker, start_report_job, start_solve_job, switch_analysis_kind,
 };
 pub use panels::bcs_loads::{
     BcType, LoadType, add_bc, add_bc_from_selection, add_load, add_load_from_selection,

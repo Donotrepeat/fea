@@ -7,8 +7,10 @@
 //! property panels (M4-11..M4-15) read to decide which editor to show.
 //!
 //! Add (`+`) and delete (`✕`) buttons mutate [`AppState::case`] directly;
-//! every mutation sets [`AppState::dirty`], and group add/remove also bumps
-//! [`AppState::scene_version`] because groups drive scene highlighting.
+//! every mutation sets [`AppState::dirty`], bumps
+//! [`AppState::scene_version`] where it drives scene highlighting, and
+//! refreshes the live validation report (M4-24) so dangling references
+//! surface immediately.
 //!
 //! No undo in v1: deletions are immediate and can only be reverted by closing
 //! the document without saving.
@@ -18,9 +20,10 @@
 //!   panel is visible, egui itself does not want the keyboard (no text field
 //!   has focus) and the item is deletable — not only when the tree "has
 //!   focus" (egui has no per-panel focus concept).
-//! - The tree stays **dumb**: no edit validation happens here. Invalid
+//! - The tree stays **dumb**: no edit validation happens here, but every
+//!   mutation refreshes the case validation report (M4-24) so invalid
 //!   mutations (e.g. deleting a group still referenced by a BC) are flagged
-//!   by case validation (M4-24) before save, not by this panel.
+//!   live by the Validation panel, not only before save.
 //! - Groups are added **from the viewport face selection** (M4-05); the
 //!   button is disabled with a tooltip while `state.selection.faces` is
 //!   empty. The full groups editor (rename, add-from-selection form, volume
@@ -35,6 +38,7 @@ use fema_core::groups::GroupDef;
 use fema_core::ids::EntityTag;
 use fema_core::material::MaterialRecord;
 
+use crate::panels::materials::refresh_validation;
 use crate::state::{AppState, TreeItem};
 
 // ---------------------------------------------------------------------------
@@ -140,6 +144,7 @@ pub fn add_group_from_selection(state: &mut AppState) -> Option<String> {
     state.dirty = true;
     state.touch_scene();
     state.tree_selection = TreeItem::Group(name.clone());
+    refresh_validation(state);
     Some(name)
 }
 
@@ -158,6 +163,7 @@ pub fn add_material_from_library(state: &mut AppState, name: &str) -> usize {
     let index = state.case.materials.len() - 1;
     state.dirty = true;
     state.tree_selection = TreeItem::Material(index);
+    refresh_validation(state);
     index
 }
 
@@ -170,6 +176,7 @@ pub fn add_bc(state: &mut AppState) -> usize {
     let index = state.case.bcs.len() - 1;
     state.dirty = true;
     state.tree_selection = TreeItem::Bc(index);
+    refresh_validation(state);
     index
 }
 
@@ -185,6 +192,7 @@ pub fn add_load(state: &mut AppState) -> usize {
     let index = state.case.loads.len() - 1;
     state.dirty = true;
     state.tree_selection = TreeItem::Load(index);
+    refresh_validation(state);
     index
 }
 
@@ -193,10 +201,11 @@ pub fn add_load(state: &mut AppState) -> usize {
 /// leave the case untouched.
 ///
 /// Deleting a group does **not** cascade into BC/load/material references
-/// (the tree stays dumb; the dangling references are flagged by case
-/// validation, M4-24). `dirty` is set on every actual removal; group removal
-/// also bumps `scene_version`. After an indexed removal the selections of
-/// following entries shift down (see [`selection_after_removal`]).
+/// (the tree stays dumb), but the mutation refreshes the live validation
+/// report (M4-24) so the dangling references are flagged immediately.
+/// `dirty` is set on every actual removal; group removal also bumps
+/// `scene_version`. After an indexed removal the selections of following
+/// entries shift down (see [`selection_after_removal`]).
 pub fn remove_item(state: &mut AppState, item: &TreeItem) {
     let removed = match item {
         TreeItem::None
@@ -239,6 +248,7 @@ pub fn remove_item(state: &mut AppState, item: &TreeItem) {
     if removed {
         state.dirty = true;
         state.tree_selection = selection_after_removal(&state.tree_selection, item);
+        refresh_validation(state);
     }
 }
 
@@ -925,6 +935,40 @@ mod tests {
         remove_item(&mut state, &TreeItem::Bc(0)); // "body", before the selection
         assert_eq!(state.tree_selection, TreeItem::Bc(0), "index shifted down");
         assert_eq!(state.case.bcs[0].group(), Some("top"));
+    }
+
+    /// Live validation (M4-24): tree add/remove mutations refresh the
+    /// validation report — deleting a group referenced by a BC flags the
+    /// dangling reference immediately, not only before save.
+    #[test]
+    fn tree_mutations_refresh_the_live_validation_report() {
+        let mut state = fixture_state();
+        assert!(
+            state.validation.is_none(),
+            "fixture starts without a validation report"
+        );
+
+        // Template adds refresh too (the TODO/first-group references could
+        // newly dangle if that group is later renamed or removed).
+        add_bc(&mut state);
+        assert!(state.validation.is_some(), "add_bc refreshes validation");
+
+        // Deleting the group referenced by bc[0] leaves a dangling reference
+        // that the refreshed report must flag right away.
+        remove_item(&mut state, &TreeItem::Group("top".to_owned()));
+        let report = state.validation.as_ref().expect("report refreshed");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.path.starts_with("bc[0]")),
+            "the dangling BC reference must be flagged:\n{report}"
+        );
+
+        // Non-mutations (stale items) do not refresh: the report is kept.
+        let before = state.validation.clone();
+        remove_item(&mut state, &TreeItem::Bc(9));
+        assert_eq!(state.validation, before, "a no-op removal keeps the report");
     }
 
     #[test]

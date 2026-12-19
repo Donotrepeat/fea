@@ -12,6 +12,8 @@
 //! * a **Copy** button puts the whole ring buffer on the clipboard in the
 //!   same plain-text format.
 
+use std::collections::VecDeque;
+
 use egui::Ui;
 
 use fema_core::progress::LogLevel;
@@ -94,7 +96,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
 /// Formats the log history as plain text for the Copy button (one
 /// `[level] source: text` line per entry, oldest first).
 #[must_use]
-pub fn format_log(log: &[LogLine]) -> String {
+pub fn format_log(log: &VecDeque<LogLine>) -> String {
     log.iter()
         .map(|line| {
             format!(
@@ -147,9 +149,9 @@ mod tests {
             state.push_log(LogLevel::Info, "test", format!("line {i}"));
         }
         assert_eq!(state.log.len(), MAX_LOG_LINES);
-        assert_eq!(state.log.first().expect("non-empty").text, "line 7");
+        assert_eq!(state.log.front().expect("non-empty").text, "line 7");
         assert_eq!(
-            state.log.last().expect("non-empty").text,
+            state.log.back().expect("non-empty").text,
             format!("line {}", MAX_LOG_LINES + 6)
         );
         assert!(state.log_auto_scroll, "auto-scroll defaults to on");

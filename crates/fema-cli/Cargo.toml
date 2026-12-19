@@ -15,7 +15,6 @@ path = "src/main.rs"
 [dependencies]
 fema-pipeline = { workspace = true, default-features = false }
 fema-core.workspace = true
-fema-cfd.workspace = true
 fema-post.workspace = true
 clap.workspace = true
 anyhow.workspace = true

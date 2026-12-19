@@ -36,7 +36,7 @@ jobs:
           sudo apt-get install --no-install-recommends --yes \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -50,7 +50,7 @@ jobs:
           sudo apt-get install --no-install-recommends --yes \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
-      - run: cargo test --workspace
+      - run: cargo test --workspace --locked
 
   headless:
     runs-on: ubuntu-latest
@@ -59,11 +59,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build headless CLI (no default features, no GUI/PDF)
-        run: cargo build -p fema-cli --no-default-features
+        run: cargo build --locked -p fema-cli --no-default-features
+      # `cli_run`/`cli_report` are cfg-gated for headless (W13-1); `check`,
+      # `materials` and `cfd` also compile without default features and run
+      # headless, covering the remaining commands of the no-GUI/no-PDF CLI.
       - name: Test headless CLI suites
         run: |
-          cargo test -p fema-cli --no-default-features \
-            --test cli_run --test cli_report
+          cargo test --locked -p fema-cli --no-default-features \
+            --test cli_run --test cli_report --test check --test materials --test cfd
 
   build-release:
     runs-on: ubuntu-latest
@@ -77,7 +80,60 @@ jobs:
           sudo apt-get install --no-install-recommends --yes \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
-      - run: cargo build --workspace --release
+      - run: cargo build --workspace --release --locked
+
+  # Feature-gated code (test-gmsh/test-openfoam/test-calculix/test-elmer
+  # test suites, the wgpu renderer) is never linted by the push `clippy` job
+  # above, which uses default features only. Lint it nightly/on-demand (D18):
+  # enabling the features compiles the gated test code; the external tools
+  # themselves are not needed for clippy.
+  clippy-features:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GUI system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      - name: Clippy with every feature enabled
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Clippy the headless (no-default-features) CLI
+        run: cargo clippy -p fema-cli --no-default-features --all-targets --locked -- -D warnings
+
+  # The offscreen wgpu renderer is the GUI's most environment-sensitive
+  # component; `test-wgpu` exists for exactly this job (Cargo.toml comment:
+  # "on CI with Mesa run with WGPU_BACKEND=gl for llvmpipe"). Nightly/on-demand
+  # per D18.
+  gui-wgpu:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      WGPU_BACKEND: gl
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Mesa/GL system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev \
+            libgl1-mesa-dri mesa-utils
+      - name: Probe the GL software rasterizer
+        run: glxinfo -B | head -5 || true
+      - name: Test the wgpu-gated GUI suites
+        run: cargo test --locked -p fema-gui --features test-wgpu
 
   gmsh:
     # Heavy external-tool job: nightly schedule or manual workflow_dispatch only (D18).
@@ -113,7 +169,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run validation benchmarks (release)
-        run: cargo test --release -p fema-validation
+        run: cargo test --release --locked -p fema-validation
 
   calculix:
     # Heavy external-tool job: nightly schedule or manual workflow_dispatch only (D18).
@@ -138,7 +194,7 @@ jobs:
         # -v (also used by ToolPaths::version), so fall back to it if needed.
         run: (ccx --version || ccx -v) 2>&1
       - name: Test CalculiX cross-checks (release)
-        run: cargo test --release -p fema-validation --features test-calculix,test-gmsh
+        run: cargo test --release --locked -p fema-validation --features test-calculix,test-gmsh
 
   elmer:
     # Heavy external-tool job: nightly schedule or manual workflow_dispatch only (D18).
@@ -167,7 +223,7 @@ jobs:
       - name: Show ElmerSolver version
         run: ElmerSolver --version
       - name: Test Elmer cross-checks (release)
-        run: cargo test --release -p fema-validation --features test-elmer
+        run: cargo test --release --locked -p fema-validation --features test-elmer
 
   openfoam:
     # Heavy external-tool job: nightly schedule or manual workflow_dispatch only (D18).
@@ -223,7 +279,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain (rustup)
         # Download and execute rustup-init instead of `curl ... | sh`: a
-        # container step's default shell is `sh -e` (no pipefail), so a curl
+        # container step's default shell is `sh -e` (no pipefail), a curl
         # failure in a pipeline could be masked by the downstream `sh`.
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \

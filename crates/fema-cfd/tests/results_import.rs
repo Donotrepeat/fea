@@ -158,6 +158,36 @@ fn internal_patches() -> Vec<PatchPlan> {
     ]
 }
 
+/// Writes the fixture run directory in real `foamToVTK -legacy` layout:
+/// the volume as `VTK/<case>_<time>.vtk` and each patch as
+/// `VTK/<patch>/<patch>_<time>.vtk` (the file stems are `<patch>_<time>`,
+/// never the bare patch name).
+fn write_real_foamtovtk_dir(tmp: &TempDir) -> PathBuf {
+    let dir = tmp.path().join("case");
+    let vtk_dir = dir.join("postProcessing/foamToVTK/0/pipe");
+    fs::create_dir_all(&vtk_dir).expect("create foamToVTK directory");
+    fs::write(vtk_dir.join("pipe_5.vtk"), fixture("box.vtk"))
+        .unwrap_or_else(|error| panic!("box.vtk: {error}"));
+    for patch in ["inlet", "outlet", "walls"] {
+        let patch_dir = vtk_dir.join(patch);
+        fs::create_dir_all(&patch_dir).expect("create patch directory");
+        fs::write(
+            patch_dir.join(format!("{patch}_5.vtk")),
+            fixture(&format!("{patch}.vtk")),
+        )
+        .unwrap_or_else(|error| panic!("{patch}.vtk: {error}"));
+    }
+    write_dat(&dir, "forces/0", "forces.dat", "forces-legacy.dat");
+    write_dat(
+        &dir,
+        "forceCoeffs/0",
+        "coefficients.dat",
+        "coefficients.dat",
+    );
+    write_dat(&dir, "yPlus/0", "yPlus.dat", "yplus.dat");
+    dir
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -262,6 +292,34 @@ fn imports_internal_flow_results() {
     assert!(summary.check_mesh.is_some());
     assert_eq!(summary.mesh.n_nodes, 12);
     assert_eq!(summary.mesh.n_elements, 2);
+}
+
+/// Real `foamToVTK -legacy` writes patches as `VTK/<patch>/<patch>_<time>.vtk`
+/// (stems are `<patch>_<time>`, never the bare patch name): the parent
+/// directory must resolve the patch, or every patch would be silently
+/// dropped and `pressure_drop` would be lost.
+#[test]
+fn imports_patches_from_real_foamtovtk_layout() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = write_real_foamtovtk_dir(&tmp);
+    let rs = import_results(&plan(internal_patches()), &dir, &run_info()).expect("import");
+    let ResultMesh::Unstructured { patches, .. } = &rs.mesh else {
+        panic!("CFD results carry an unstructured mesh");
+    };
+    let patch_names: Vec<&str> = patches.iter().map(|patch| patch.name.as_str()).collect();
+    assert_eq!(patch_names, vec!["inlet", "outlet", "walls"]);
+    // The wall contours the GUI needs ride along, and the area-weighted
+    // pressure drop is computed from the patches.
+    let wall_fields: Vec<&str> = patches[2]
+        .point_fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(wall_fields, vec!["yPlus", "wallShearStress"]);
+    let Summary::Cfd(summary) = &rs.summary else {
+        panic!("CFD results carry a CfdSummary");
+    };
+    assert_relative_eq!(summary.pressure_drop.unwrap(), 120.0 - 72.0, epsilon = 1e-9);
 }
 
 /// `summary.json` shape per contracts §12.3: internally tagged `kind: "cfd"`

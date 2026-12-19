@@ -2,8 +2,9 @@
 //!
 //! [`write_msh_tet10`] writes a [`Mesh`] as MSH 4.1 ASCII: one `$Entities`
 //! entry per entity tag (points at their node position, curves/surfaces/
-//! volumes with bounding boxes; volumes list all face tags as bounding
-//! surfaces), `$Nodes` in one block per owning entity, and `$Elements` with
+//! volumes with bounding boxes; volumes list the tags of the faces that
+//! actually bound them, derived from the tri→tet linkage), `$Nodes` in one
+//! block per owning entity, and `$Elements` with
 //! one block per (dimension, tag, type) group. Element tags are renumbered
 //! 1..N; node tags are index + 1.
 //!
@@ -16,7 +17,7 @@
 //! `GMSH_TET10_TO_FEMA` is its own inverse, so the same permutation applies in
 //! both directions). Tri6, Line3 and point elements share our ordering.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -110,10 +111,14 @@ fn node_bbox(mesh: &Mesh, nodes: &[NodeIdx]) -> Option<Aabb> {
 /// Writes the `$Entities` section: one entity per distinct element tag.
 ///
 /// Points sit at their node position; curves and surfaces carry their node
-/// bounding box; volumes carry the bounding box of their tetrahedra plus all
-/// face tags as bounding surfaces (no physical tags anywhere; per contracts
-/// §8.1). `fallback_point` is the point entity that owns the nodes no
-/// element refers to; it is only needed for a mesh without any element.
+/// bounding box; volumes carry the bounding box of their tetrahedra plus the
+/// tags of the faces actually bounding them, derived from the tri→tet
+/// linkage (no physical tags anywhere; per contracts §8.1). `fallback_point`
+/// is the point entity that owns the nodes no element refers to; it is only
+/// needed for a mesh without any element. A mesh without tri→tet linkage
+/// (`Mesh::validate` allows that state) falls back to listing every face
+/// tag on every volume — correct only for single-volume meshes, and warned
+/// about.
 fn write_entities(
     mesh: &Mesh,
     fallback_point: Option<(i32, Vec3)>,
@@ -124,6 +129,13 @@ fn write_entities(
     let face_groups = group_by_tag(&mesh.tri_face);
     let face_tags = mesh.face_tags();
     let volume_groups = group_by_tag(&mesh.tet_volume);
+    let bounding = bounding_faces_by_volume(mesh);
+    if bounding.is_none() {
+        tracing::warn!(
+            "mesh carries no tri-to-tet linkage; every volume lists all face tags as \
+             bounding surfaces (correct only for single-volume meshes)"
+        );
+    }
 
     writeln!(out, "$Entities")?;
     writeln!(
@@ -181,14 +193,42 @@ fn write_entities(
             .flat_map(|&tet| mesh.tets[tet])
             .collect::<Vec<NodeIdx>>();
         write_bbox(out, node_bbox(mesh, &nodes))?;
-        write!(out, " 0 {}", face_tags.len())?;
-        for &face in &face_tags {
+        // Bounding faces of *this* volume: the tags of the boundary
+        // triangles whose parent tet belongs to it. With no linkage the
+        // fallback lists every face tag (single-volume correctness).
+        let faces: Vec<EntityTag> = match &bounding {
+            Some(map) => map
+                .get(tag)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            None => face_tags.clone(),
+        };
+        write!(out, " 0 {}", faces.len())?;
+        for face in &faces {
             write!(out, " {face}")?;
         }
         writeln!(out)?;
     }
 
     writeln!(out, "$EndEntities")
+}
+
+/// Bounding face tags per volume tag, derived from the tri→tet linkage: a
+/// boundary triangle bounds the volume of its parent tet. `None` when the
+/// mesh carries no linkage — the caller then falls back to listing every
+/// face tag on every volume.
+fn bounding_faces_by_volume(mesh: &Mesh) -> Option<HashMap<EntityTag, BTreeSet<EntityTag>>> {
+    if mesh.tri_parent.len() != mesh.tris.len() {
+        return None;
+    }
+    let mut map: HashMap<EntityTag, BTreeSet<EntityTag>> = HashMap::new();
+    for (tri, parent) in mesh.tri_parent.iter().enumerate() {
+        let volume = mesh.tet_volume[parent.tet as usize];
+        map.entry(volume).or_default().insert(mesh.tri_face[tri]);
+    }
+    Some(map)
 }
 
 /// One `$Nodes` block: the nodes owned by one entity.

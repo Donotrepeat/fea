@@ -16,7 +16,9 @@
 //! contracts §16 has no separate display-only highlight set.
 //!
 //! Every mutation sets [`AppState::dirty`] and bumps
-//! [`AppState::scene_version`] because groups drive scene colours/highlight.
+//! [`AppState::scene_version`] because groups drive scene colours/highlight,
+//! and refreshes the live validation report (M4-24) — groups are referenced
+//! by BC/load/material entries, so add/rename/delete can dangle references.
 //! Empty or duplicate names (case-insensitive, including the reserved `all`)
 //! are rejected by the pure helpers with an error message and leave the state
 //! unchanged; the panel shows that message inline.
@@ -26,6 +28,7 @@ use egui::Ui;
 use fema_core::groups::GroupDef;
 use fema_core::ids::EntityTag;
 
+use crate::panels::materials::refresh_validation;
 use crate::state::{AppState, TreeItem};
 
 /// Kind of entities a group row primarily contains.
@@ -212,6 +215,9 @@ pub fn add_group_from_selection_named(state: &mut AppState, name: &str) -> Resul
     state.dirty = true;
     state.touch_scene();
     state.tree_selection = TreeItem::Group(name.clone());
+    // Live validation (M4-24): groups are referenced by BC/load/material
+    // entries, so an added group can change the report.
+    refresh_validation(state);
     Ok(name)
 }
 
@@ -238,6 +244,7 @@ pub fn add_volume_group(
     state.dirty = true;
     state.touch_scene();
     state.tree_selection = TreeItem::Group(name.clone());
+    refresh_validation(state);
     Ok(name)
 }
 
@@ -264,6 +271,9 @@ pub fn rename_group(state: &mut AppState, old: &str, new: &str) -> Result<String
     if state.tree_selection == TreeItem::Group(old.to_owned()) {
         state.tree_selection = TreeItem::Group(new_name.clone());
     }
+    // A rename dangles every BC/load/material reference to the old name;
+    // refresh so the validation panel flags them immediately.
+    refresh_validation(state);
     Ok(new_name)
 }
 
@@ -277,6 +287,9 @@ pub fn delete_group(state: &mut AppState, name: &str) -> bool {
     if state.tree_selection == TreeItem::Group(name.to_owned()) {
         state.tree_selection = TreeItem::None;
     }
+    // Deleting dangles the BC/load/material references to this group; the
+    // refreshed report flags them immediately.
+    refresh_validation(state);
     true
 }
 
@@ -293,6 +306,9 @@ pub fn select_group(state: &mut AppState, name: &str) -> bool {
         state.selection.faces = faces;
         state.touch_scene();
     }
+    // The group editor keeps the validation report live like every other
+    // mutator (selecting is cheap and keeps the panels consistent).
+    refresh_validation(state);
     true
 }
 
@@ -782,5 +798,59 @@ mod tests {
             "successful volume add clears the volume error slot"
         );
         assert!(volume_state.case.groups.contains_key("volume1_1"));
+    }
+
+    /// Live validation (M4-24): group add/rename/delete/select refresh the
+    /// validation report — renaming a group referenced by a BC flags the
+    /// dangling reference immediately.
+    #[test]
+    fn group_mutations_refresh_the_live_validation_report() {
+        use fema_core::case::BcSpec;
+
+        let mut state = fixture_state();
+        state.case.bcs.push(BcSpec::Fixed {
+            group: "top".to_owned(),
+        });
+        assert!(state.validation.is_none(), "no report before any mutation");
+
+        // Select refreshes (cheap consistency with the other mutators).
+        assert!(select_group(&mut state, "top"));
+        assert!(
+            state.validation.is_some(),
+            "select_group refreshes validation"
+        );
+
+        // Add refreshes.
+        state.validation = None;
+        state.selection.faces = BTreeSet::from([5]);
+        add_group_from_selection_named(&mut state, "clamp").expect("add group");
+        assert!(state.validation.is_some(), "add refreshes validation");
+
+        // Renaming the group referenced by bc[0] dangles that reference; the
+        // refreshed report must flag it immediately.
+        rename_group(&mut state, "top", "fixture").expect("rename");
+        let report = state.validation.as_ref().expect("report refreshed");
+        assert!(
+            report.diagnostics.iter().any(|d| d.path.starts_with("bc[")),
+            "the rename must refresh a report flagging dangling references:\n{report}"
+        );
+
+        // Delete refreshes; a no-op delete (unknown group) does not.
+        let before = state.validation.clone();
+        assert!(!delete_group(&mut state, "missing"));
+        assert_eq!(state.validation, before, "a no-op delete keeps the report");
+        assert!(delete_group(&mut state, "fixture"));
+        assert!(
+            state.validation.is_some(),
+            "an actual delete refreshes the report too"
+        );
+
+        // Volume-group adds refresh too.
+        state.validation = None;
+        add_volume_group(&mut state, "body2", &[2]).expect("volume group");
+        assert!(
+            state.validation.is_some(),
+            "volume add refreshes validation"
+        );
     }
 }

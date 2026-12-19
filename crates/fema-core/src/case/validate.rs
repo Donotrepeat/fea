@@ -908,8 +908,14 @@ impl Validator<'_, '_> {
             );
         }
 
-        if transient && self.case.time.is_none() {
-            self.error("time", "transient CFD requires a [time] table (end, step)");
+        if transient {
+            match &self.case.time {
+                None => self.error("time", "transient CFD requires a [time] table (end, step)"),
+                // Same shared rules as thermal (minus the initial temperature,
+                // which CFD does not use): end > 0, 0 < step <= end, output
+                // times in (0, end].
+                Some(time) => validate_time(self, time, false),
+            }
         }
     }
 
@@ -963,6 +969,22 @@ fn validate_time(v: &mut Validator<'_, '_>, time: &TimeSpec, needs_initial_tempe
                 format!("output time {t} must lie in (0, end] = (0, {}]", time.end),
             );
         }
+    }
+    if let Some(interval) = time.write_interval
+        && !is_positive(interval)
+    {
+        v.error(
+            "time.write_interval",
+            format!("write_interval = {interval} must be > 0"),
+        );
+    }
+    if let Some(courant) = time.max_courant
+        && !is_positive(courant)
+    {
+        v.error(
+            "time.max_courant",
+            format!("max_courant = {courant} must be > 0"),
+        );
     }
 }
 

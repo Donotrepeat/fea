@@ -261,3 +261,73 @@ fn use_in_report_reports_invalid_inputs() {
         "error must name the results dir: {message}"
     );
 }
+
+/// The "Use in report" action runs as a background `JobKind::Report` job:
+/// the captured PNG is written and the report regenerated off the UI thread
+/// (no pipeline re-run), with the completion recorded in the log panel.
+#[test]
+fn use_in_report_runs_as_a_background_job() {
+    use std::time::{Duration, Instant};
+
+    use fema_gui::jobs::{self, JobKind};
+
+    let (_dir, results, case) = fixture_results();
+    let mut state = AppState::for_tests();
+    state.case = case;
+
+    jobs::start_report_image(tiny_png([0, 128, 0, 255]), &results, &mut state)
+        .expect("start the report-image job");
+    assert!(state.jobs.is_busy(), "the job is active right after start");
+    assert_eq!(state.jobs.kind, Some(JobKind::Report));
+
+    // Drain events like the egui frame loop does until the job is done.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.jobs.is_busy() {
+        jobs::poll(&mut state);
+        assert!(
+            Instant::now() < deadline,
+            "report job did not finish in 30s"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    jobs::poll(&mut state);
+
+    // The report was regenerated with the embedded viewport image.
+    let html = fs::read_to_string(results.join("report/report.html")).expect("read report");
+    assert_eq!(html.matches("<figure>").count(), 1, "one embedded figure");
+    assert!(html.contains("data:image/png;base64,"));
+    assert!(fs::read(results.join("report/images/viewport_1.png")).is_ok());
+
+    // The completion is visible in the log panel, without a failure toast.
+    assert!(
+        state
+            .log
+            .iter()
+            .any(|line| line.source == "report" && line.text.contains("regenerated report")),
+        "the log must record the regenerated report: {:?}",
+        state.log
+    );
+    assert!(
+        state
+            .log
+            .iter()
+            .any(|line| line.source == "jobs" && line.text.contains("Report job finished")),
+        "the log must record the job completion: {:?}",
+        state.log
+    );
+    assert!(
+        state.jobs.toast.is_none(),
+        "a successful job leaves no toast"
+    );
+
+    // The image-payload job regenerates in place: it installs no pipeline
+    // outputs, so the (here unloaded) results are not touched.
+    assert!(state.results.is_none());
+
+    // An empty capture is refused up front without starting a job.
+    let mut fresh = AppState::for_tests();
+    let err = jobs::start_report_image(Vec::new(), &results, &mut fresh)
+        .expect_err("empty PNG must be refused");
+    assert!(err.contains("empty"));
+    assert!(!fresh.jobs.is_busy(), "no job was started");
+}

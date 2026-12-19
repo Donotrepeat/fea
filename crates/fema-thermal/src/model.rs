@@ -228,6 +228,19 @@ pub(crate) fn resolve_bc_faces(input: &FemInput) -> Result<Vec<ResolvedFaceBc>, 
                         reason: "h must be positive".to_string(),
                     });
                 }
+                // Ambient temperatures are absolute kelvin (like every
+                // temperature in a case): a value at or below 0 K is almost
+                // always a Celsius/ Fahrenheit mix-up, which would produce
+                // plausible-looking garbage instead of an error.
+                if !ambient.is_finite() || *ambient <= 0.0 {
+                    return Err(ThermalError::InvalidBc {
+                        group: group.clone(),
+                        reason: format!(
+                            "ambient = {ambient} K must be a positive absolute \
+                             temperature (Celsius? use K = °C + 273.15)"
+                        ),
+                    });
+                }
                 for &tri in &resolved.tris {
                     if owners.get(&tri) != Some(&index) {
                         continue;
@@ -262,6 +275,17 @@ pub(crate) fn resolve_bc_faces(input: &FemInput) -> Result<Vec<ResolvedFaceBc>, 
                 // resolved per owned face below.
                 if let Some(eps) = emissivity {
                     validate_emissivity(group, *eps)?;
+                }
+                // Same absolute-kelvin rule as convection: T⁴ is sign-blind,
+                // so a Celsius/Fahrenheit mix-up would run silently.
+                if !ambient.is_finite() || *ambient <= 0.0 {
+                    return Err(ThermalError::InvalidBc {
+                        group: group.clone(),
+                        reason: format!(
+                            "ambient = {ambient} K must be a positive absolute \
+                             temperature (Celsius? use K = °C + 273.15)"
+                        ),
+                    });
                 }
                 for &tri in &resolved.tris {
                     if owners.get(&tri) != Some(&index) {
@@ -614,6 +638,43 @@ mod tests {
         let error = build_thermal_model(&input).expect_err("h = 0");
         let message = error.to_string();
         assert!(message.contains("h must be positive"), "{message}");
+    }
+
+    #[test]
+    fn non_positive_ambient_temperatures_are_rejected() {
+        // A Celsius mix-up (`ambient = -20`) must be an error, not
+        // plausible-looking garbage: ambient temperatures are absolute K.
+        let convection = box_input(
+            vec![BcSpec::Convection {
+                group: "xmax".to_owned(),
+                h: 10.0,
+                ambient: -20.0,
+            }],
+            167.0,
+        );
+        let message = build_thermal_model(&convection)
+            .expect_err("ambient = -20 K")
+            .to_string();
+        assert!(
+            message.contains("positive absolute temperature"),
+            "unexpected message: {message}"
+        );
+
+        let radiation = box_input(
+            vec![BcSpec::Radiation {
+                group: "xmax".to_owned(),
+                emissivity: Some(0.8),
+                ambient: -20.0,
+            }],
+            167.0,
+        );
+        let message = build_thermal_model(&radiation)
+            .expect_err("ambient = -20 K")
+            .to_string();
+        assert!(
+            message.contains("positive absolute temperature"),
+            "unexpected message: {message}"
+        );
     }
 
     #[test]

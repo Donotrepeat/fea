@@ -180,8 +180,34 @@ impl ResultsDir {
     /// `point_vertex.u32`.
     ///
     /// # Errors
-    /// [`StoreError::Io`] / [`StoreError::Json`] if a file cannot be written.
+    /// [`StoreError::Io`] / [`StoreError::Json`] if a file cannot be written;
+    /// [`StoreError::Format`] if the mesh violates the store's length
+    /// invariants (`tri_parent`/`tri_face`/`tet_volume`/... must match the
+    /// element counts — call `Mesh::normalize` first), so a mesh that cannot
+    /// be read back is never written in the first place.
     pub fn write_mesh(&self, mesh: &Mesh) -> Result<(), StoreError> {
+        // Same invariants `read_tet10` enforces, checked up front: writing
+        // a mesh the reader would reject produces an unreadable directory
+        // with no error at write time.
+        let mismatches: [(&str, usize, usize); 5] = [
+            ("tet_volume", mesh.tet_volume.len(), mesh.tets.len()),
+            ("tri_face", mesh.tri_face.len(), mesh.tris.len()),
+            ("tri_parent", mesh.tri_parent.len(), mesh.tris.len()),
+            ("line_curve", mesh.line_curve.len(), mesh.lines.len()),
+            ("point_vertex", mesh.point_vertex.len(), mesh.points.len()),
+        ];
+        for (array, len, expected) in mismatches {
+            if len != expected {
+                return Err(StoreError::format(
+                    &self.path(&format!("mesh/{array}.u32")),
+                    format!(
+                        "{array} has {len} entries but the mesh has {expected} elements; \
+                         run `Mesh::normalize` to link boundary entities before storing"
+                    ),
+                ));
+            }
+        }
+
         self.ensure_dir("mesh")?;
 
         let nodes: Vec<f64> = mesh.nodes.iter().flat_map(|p| p.iter()).copied().collect();
@@ -585,18 +611,31 @@ impl ResultsDir {
         }
 
         let mut tri_parent = Vec::with_capacity(tris.len());
-        for pair in tri_parent_raw.as_chunks::<2>().0 {
+        for (tri, pair) in tri_parent_raw.as_chunks::<2>().0.iter().enumerate() {
             let (tet, local_face) = (pair[0], pair[1]);
             let face = u8::try_from(local_face).ok().filter(|f| *f < 4);
             match face {
-                Some(face) => tri_parent.push(TriParent {
+                Some(face) if (tet as usize) < tets.len() => tri_parent.push(TriParent {
                     tet,
                     local_face: face,
                 }),
+                Some(_) => {
+                    return Err(StoreError::format(
+                        &self.path("mesh/tri_parent.u32"),
+                        format!(
+                            "triangle {tri} references tet {tet}, but tets.u32 has only {} \
+                             (corrupt or mesh-mismatched file)",
+                            tets.len()
+                        ),
+                    ));
+                }
                 None => {
                     return Err(StoreError::format(
                         &self.path("mesh/tri_parent.u32"),
-                        format!("invalid local face index {local_face} (must be 0..4)"),
+                        format!(
+                            "triangle {tri}: invalid local face index {local_face} (must be \
+                             0..4)"
+                        ),
                     ));
                 }
             }

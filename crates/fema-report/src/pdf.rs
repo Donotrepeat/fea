@@ -149,18 +149,45 @@ fn render_typ(data: &ReportData) -> Result<String, ReportError> {
 /// `$` (math), `@` (references), `_` / `*` (emphasis/strong), `~` (shorthand
 /// for a non-breaking space), `"` (smart quotes) and `[` / `]` (content
 /// blocks — also keeps `Fx [N]`-style headers from nesting blocks), plus
-/// `` ` `` (raw/code spans).
+/// `` ` `` (raw/code spans), `%` (comment-like hazard), `<` / `>` (labels)
+/// and `/` (term lists and `//` comments).
+///
+/// Values are interpolated at the *start* of Typst content blocks
+/// (`([{{ row.value }}], …)`), where markup shorthands are active even
+/// though the value is not at the start of a line: `- `/`+ `/`= ` start
+/// list/heading items and `1.`/`1)` start enum items. The leading marker
+/// character of such values is escaped so the value is always text.
 #[cfg(feature = "pdf")]
 fn typ_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            '\\' | '#' | '$' | '@' | '_' | '*' | '~' | '"' | '[' | ']' | '`' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
+    // Leading-position hazards, single pass: a leading `-`/`+`/`=` starts a
+    // list/heading item; a leading digit run followed by `.` or `)` (at the
+    // position right after the run) starts an enum item.
+    let n_digits = s.chars().take_while(char::is_ascii_digit).count();
+    for (pos, c) in s.chars().enumerate() {
+        let leading_marker = (pos == 0 && matches!(c, '-' | '+' | '='))
+            || (n_digits > 0 && pos == n_digits && matches!(c, '.' | ')'));
+        let special = matches!(
+            c,
+            '\\' | '#'
+                | '$'
+                | '@'
+                | '_'
+                | '*'
+                | '~'
+                | '"'
+                | '['
+                | ']'
+                | '`'
+                | '%'
+                | '<'
+                | '>'
+                | '/'
+        );
+        if leading_marker || special {
+            out.push('\\');
         }
+        out.push(c);
     }
     out
 }
@@ -517,6 +544,27 @@ mod tests {
         assert_eq!(typ_escape("Fx [N]"), "Fx \\[N\\]");
         assert_eq!(typ_escape(r"a\b"), "a\\\\b");
         assert_eq!(typ_escape("a`b"), "a\\`b");
+        // Comment/label hazards, escaped wherever they appear.
+        assert_eq!(typ_escape("a%b"), "a\\%b");
+        assert_eq!(typ_escape("<label>"), "\\<label\\>");
+        assert_eq!(typ_escape("a/b"), "a\\/b");
+    }
+
+    #[test]
+    fn typ_escape_neutralizes_leading_markup_shorthands() {
+        // Values land at the start of Typst content blocks, where these
+        // would otherwise start list / heading / enum items.
+        assert_eq!(typ_escape("- front"), "\\- front");
+        assert_eq!(typ_escape("+ front"), "\\+ front");
+        assert_eq!(typ_escape("= front"), "\\= front");
+        assert_eq!(typ_escape("1. front"), "1\\. front");
+        assert_eq!(typ_escape("12) front"), "12\\) front");
+        // Values that merely *contain* digits or start with digits but no
+        // enum terminator stay untouched.
+        assert_eq!(typ_escape("1.5 mm"), "1\\.5 mm");
+        assert_eq!(typ_escape("12 mm"), "12 mm");
+        assert_eq!(typ_escape("step 2. done"), "step 2. done");
+        assert_eq!(typ_escape(""), "");
     }
 
     #[test]
@@ -569,6 +617,16 @@ mod tests {
         let mut data = fixture_data();
         data.case_name = "evil#page(numbering: none)".to_owned();
         data.tables[0].title = "x $y$ *strong* @ref [link]".to_owned();
+        // Leading markup shorthands: a group name like `-front` at the start
+        // of a content block would start a list item; `1.` an enum item;
+        // `<x>` a label (silently disappearing); `%%`/`//` comment-like
+        // sequences.
+        data.geometry_file = "= heading.step".to_owned();
+        data.bcs[0].key = "1. fixed support".to_owned();
+        data.loads[0].value = "- top_face: (0, 0, \u{2212}500) N".to_owned();
+        data.materials[0].name = "<label>".to_owned();
+        data.materials[0].groups = "%%comment".to_owned();
+        data.images[0].caption = "//comment".to_owned();
         let dir = tempfile::tempdir().expect("tempdir");
         // Must not fail compilation (injection would likely produce a Typst
         // error or silently change the layout).
@@ -583,6 +641,18 @@ mod tests {
         assert!(
             typ.contains("x \\$y\\$ \\*strong\\* \\@ref \\[link\\]"),
             "user markup must be escaped in the source"
+        );
+        assert!(
+            typ.contains("\\= heading.step")
+                && typ.contains("1\\. fixed support")
+                && typ.contains("\\- top\\_face"),
+            "leading list/enum/heading markers must be escaped in the source"
+        );
+        assert!(
+            typ.contains("\\<label\\>")
+                && typ.contains("\\%\\%comment")
+                && typ.contains("\\/\\/comment"),
+            "labels and comment-like sequences must be escaped in the source"
         );
     }
 }

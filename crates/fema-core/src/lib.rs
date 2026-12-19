@@ -44,7 +44,7 @@ pub use material::{
 pub use math::{Aabb, add, cross, dot, norm, normalize, scale, sub};
 pub use mesh::{Mesh, MeshError, TriParent};
 pub use process::{
-    ProcessError, ProcessOutput, ProcessSpec, StreamKind, bash_with_env, run_streaming,
+    ProcessError, ProcessOutput, ProcessSpec, StreamKind, bash_with_env, run_streaming, shell_quote,
 };
 pub use progress::{
     CancelToken, Cancelled, ChannelSink, LogLevel, NullSink, ProgressEvent, ProgressSink,

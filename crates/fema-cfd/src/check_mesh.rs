@@ -125,21 +125,29 @@ fn message_tail(log: &str) -> Vec<String> {
 /// Parse `checkMesh` output into a [`CheckMeshSummary`] (contracts §12.3).
 ///
 /// The verdict line is `Mesh OK.` on success or `Failed N mesh checks.` on
-/// failure; older formats print no verdict line at all. [`CheckMeshSummary::ok`]
-/// is therefore `log.contains("Mesh OK") || failed_checks == 0`: the second
-/// arm exists **only** to tolerate those older formats. Real output can
-/// never contain both verdicts — a log with "Mesh OK" *and* "Failed N mesh
-/// checks" would be contradictory; if one is ever seen, the "Mesh OK" arm
-/// wins (pinned by the `contradictory_verdicts_mesh_ok_wins` test).
+/// failure. A log whose stats block parses but that carries **no** verdict
+/// line is treated as failed (with a `warn!`): unrecognized output drifting
+/// from a future checkMesh version must fail conservatively, not pass — a
+/// false-positive verdict is the worst failure direction for a mesh-quality
+/// gate. Real output can never contain both verdicts — a log with "Mesh OK"
+/// *and* "Failed N mesh checks" would be contradictory; if one is ever
+/// seen, the "Mesh OK" arm wins (pinned by the `contradictory_verdicts_mesh_ok_wins`
+/// test).
 ///
 /// Errors with [`CfdError::NoMeshStats`] when the log contains no "Mesh
 /// stats" block at all (i.e. it is not recognizable `checkMesh` output).
-/// Individual checks missing from the log (older formats, or checks the run
-/// did not perform) leave the corresponding metric at `0.0` and do not
-/// affect [`CheckMeshSummary::ok`].
+/// Individual checks missing from the log leave the corresponding metric
+/// at `0.0` and do not affect [`CheckMeshSummary::ok`].
 pub fn parse_check_mesh(log: &str) -> Result<CheckMeshSummary, CfdError> {
     let region = mesh_stats_region(log).ok_or(CfdError::NoMeshStats)?;
     let failed_checks = first_u64(&FAILED_CHECKS_RE, log).unwrap_or(0) as u32;
+    let mesh_ok = log.contains(MESH_OK_MARKER);
+    if !mesh_ok && failed_checks == 0 {
+        tracing::warn!(
+            "checkMesh log has no verdict line ('Mesh OK.' / 'Failed N mesh checks.') — \
+             unrecognized checkMesh output is treated as a failed mesh check"
+        );
+    }
     Ok(CheckMeshSummary {
         cells: first_u64(&CELLS_RE, region).unwrap_or(0),
         faces: first_u64(&FACES_RE, region).unwrap_or(0),
@@ -147,11 +155,7 @@ pub fn parse_check_mesh(log: &str) -> Result<CheckMeshSummary, CfdError> {
         max_non_orthogonality: first_f64(&NON_ORTHO_RE, log).unwrap_or(0.0),
         max_skewness: first_f64(&SKEWNESS_RE, log).unwrap_or(0.0),
         max_aspect_ratio: first_f64(&ASPECT_RATIO_RE, log).unwrap_or(0.0),
-        // The OR tolerates older formats that print no verdict line: with
-        // no "Failed N mesh checks" and no "Mesh OK" the log still counts
-        // as ok. A log containing BOTH verdicts would be contradictory and
-        // cannot occur in real checkMesh output; the "Mesh OK" arm wins.
-        ok: log.contains(MESH_OK_MARKER) || failed_checks == 0,
+        ok: mesh_ok,
         failed_checks,
         messages: message_tail(log),
     })
@@ -222,7 +226,8 @@ Failed 1 mesh check.
         assert_eq!(summary.failed_checks, 1);
     }
 
-    /// Scientific-notation check values parse like plain decimals.
+    /// Scientific-notation check values parse like plain decimals. The log
+    /// carries no verdict line, so it is conservatively not ok.
     #[test]
     fn parses_scientific_notation_values() {
         let log = "\
@@ -235,12 +240,14 @@ Max skewness = 4.1201
         assert_relative_eq!(summary.max_aspect_ratio, 43100.0, epsilon = 1e-9);
         assert_relative_eq!(summary.max_non_orthogonality, 87.2, epsilon = 1e-12);
         assert_relative_eq!(summary.max_skewness, 4.1201, epsilon = 1e-12);
-        assert!(summary.ok, "no failure line counted");
+        assert!(!summary.ok, "no verdict line means no clean bill");
     }
 
-    /// Older formats without any check lines: metrics stay 0.0, verdict ok.
+    /// Missing metric checks leave zeros; a log with no verdict line at all
+    /// is conservatively *not* ok (unrecognized output must not pass a
+    /// mesh-quality gate silently).
     #[test]
-    fn missing_checks_leave_zero_metrics_and_stay_ok() {
+    fn missing_checks_leave_zero_metrics_and_flag_no_verdict() {
         let log = "\
 Time = 0
 Mesh stats: points: 500 faces: 1200 cells: 300
@@ -251,7 +258,7 @@ Overall domain bounding box (0 0 0) (1 1 1)
         assert_relative_eq!(summary.max_aspect_ratio, 0.0, epsilon = 0.0);
         assert_relative_eq!(summary.max_skewness, 0.0, epsilon = 0.0);
         assert_relative_eq!(summary.max_non_orthogonality, 0.0, epsilon = 0.0);
-        assert!(summary.ok);
+        assert!(!summary.ok, "no verdict line means no clean bill");
         assert_eq!(summary.failed_checks, 0);
     }
 
@@ -262,6 +269,7 @@ Overall domain bounding box (0 0 0) (1 1 1)
 Mesh stats: points: 10 faces: 20 cells: 5
 Max aspect ratio = ??
 Mesh non-orthogonality Max: n/a
+Mesh OK.
 ";
         let summary = parse_check_mesh(log).expect("parses");
         assert_relative_eq!(summary.max_aspect_ratio, 0.0, epsilon = 0.0);
@@ -269,15 +277,16 @@ Mesh non-orthogonality Max: n/a
         assert!(summary.ok);
     }
 
-    /// A stats header with no counts at all still parses (zeros), while a
-    /// log without any stats header is an error.
+    /// A stats header with no counts at all still parses (zeros, flagged
+    /// not-ok without a verdict), while a log without any stats header is
+    /// an error.
     #[test]
     fn stats_header_is_required() {
         let header_only = parse_check_mesh("Mesh stats\n\nChecking geometry...\n").expect("parses");
         assert_eq!(header_only.cells, 0);
         assert_eq!(header_only.faces, 0);
         assert_eq!(header_only.points, 0);
-        assert!(header_only.ok);
+        assert!(!header_only.ok, "no verdict line means no clean bill");
 
         assert!(matches!(
             parse_check_mesh("Create time\nCreate polyMesh for time = 0\nEnd\n"),

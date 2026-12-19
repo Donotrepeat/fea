@@ -121,6 +121,19 @@ pub enum ProcessError {
     Io(#[from] std::io::Error),
 }
 
+/// Single-quotes a path for `bash -c` (POSIX-ish safety, no `~` expansion).
+///
+/// A single quote inside the path is escaped as `'\''`, so the quoted string
+/// can never be terminated early — everything after it would otherwise be
+/// interpreted as shell code.
+pub fn shell_quote(path: &Path) -> String {
+    let text = path.display().to_string();
+    if text.is_empty() {
+        return "''".to_owned();
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 /// Convenience: build a spec that runs
 /// `bash -c "source <bashrc> >/dev/null 2>&1 && <command>"` in `cwd`
 /// (contracts §7; used for OpenFOAM's `etc/bashrc`).
@@ -129,7 +142,10 @@ pub fn bash_with_env(bashrc: &Path, command: &str, cwd: &Path) -> ProcessSpec {
         program: "bash".into(),
         args: vec![
             "-c".into(),
-            format!("source '{}' >/dev/null 2>&1 && {command}", bashrc.display()),
+            format!(
+                "source {} >/dev/null 2>&1 && {command}",
+                shell_quote(bashrc)
+            ),
         ],
         cwd: Some(cwd.to_path_buf()),
         env: Vec::new(),
@@ -179,14 +195,9 @@ pub fn run_streaming(
         cwd = ?spec.cwd,
         "spawning process"
     );
-    let mut child = retry_on_executable_file_busy(|| command.spawn()).map_err(|source| {
-        ProcessError::Spawn {
-            program: spec.program.to_string_lossy().into_owned(),
-            source,
-        }
-    })?;
-    let pgid = child.id();
-
+    // Open the log file *before* spawning: it needs no child state, and a
+    // failure here (unwritable results dir, removed parent) must not leave
+    // an orphaned child running.
     let mut log = match &spec.log_file {
         Some(path) => Some(
             OpenOptions::new()
@@ -197,6 +208,13 @@ pub fn run_streaming(
         ),
         None => None,
     };
+    let mut child = retry_on_executable_file_busy(|| command.spawn()).map_err(|source| {
+        ProcessError::Spawn {
+            program: spec.program.to_string_lossy().into_owned(),
+            source,
+        }
+    })?;
+    let pgid = child.id();
 
     // Two reader threads feed a channel; the main loop below drives on_line,
     // the log file, the Log events, and the cancellation checks.
@@ -487,6 +505,32 @@ mod tests {
         );
         assert_eq!(spec.cwd.as_deref(), Some(Path::new("/run")));
         assert_eq!(spec.source_label, "simpleFoam");
+    }
+
+    #[test]
+    fn bash_with_env_quotes_bashrc_path() {
+        // A bashrc path containing a single quote must not terminate the
+        // quoted string early: everything after it would run as shell code.
+        let spec = bash_with_env(
+            Path::new("/opt/openfoam v2312 (user's)/etc/bashrc"),
+            "simpleFoam",
+            Path::new("/run"),
+        );
+        assert_eq!(
+            spec.args[1],
+            "source '/opt/openfoam v2312 (user'\\''s)/etc/bashrc' \
+             >/dev/null 2>&1 && simpleFoam"
+        );
+    }
+
+    #[test]
+    fn shell_quote_escapes() {
+        assert_eq!(
+            shell_quote(Path::new("/usr/lib/openfoam/openfoam2412/etc/bashrc")),
+            "'/usr/lib/openfoam/openfoam2412/etc/bashrc'"
+        );
+        assert_eq!(shell_quote(Path::new("it's")), r"'it'\''s'");
+        assert_eq!(shell_quote(Path::new("")), "''");
     }
 
     fn busy_err() -> std::io::Error {

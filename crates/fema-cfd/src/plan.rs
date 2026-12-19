@@ -1007,7 +1007,12 @@ fn build_patches(
                             ),
                         ));
                     }
-                } else if matches!(group, "inlet" | "outlet" | "sides" | "part") {
+                } else if matches!(group, "inlet" | "outlet" | "sides" | "part" | "walls") {
+                    // `walls` is reserved too: snappy's leftover-face logic
+                    // maps the ungrouped external surface by name, and a
+                    // user group named `walls` would silently merge the
+                    // ungrouped faces into it (wrong refinement, patch
+                    // mismatch against `0/`).
                     return Err(invalid_case(
                         loaded,
                         format!(
@@ -2152,6 +2157,23 @@ temperature = 300.0"#,
         let toml = EXTERNAL_TOML
             .replace("spoiler = { faces = [3] }", "inlet = { faces = [3] }")
             .replace("group = \"spoiler\"", "group = \"inlet\"");
+        let error = plan_case(&loaded(&toml), &cube_geometry()).expect_err("reserved");
+        let message = error.to_string();
+        assert!(message.contains("bc[3].group"), "{message}");
+        assert!(
+            message.contains("reserved external patch name"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn reserved_group_name_walls_is_rejected_for_external_flow() {
+        // `walls` collides with snappy's leftover-face mapping by name — a
+        // user group with that name would silently absorb the ungrouped
+        // external surface.
+        let toml = EXTERNAL_TOML
+            .replace("spoiler = { faces = [3] }", "walls = { faces = [3] }")
+            .replace("group = \"spoiler\"", "group = \"walls\"");
         let error = plan_case(&loaded(&toml), &cube_geometry()).expect_err("reserved");
         let message = error.to_string();
         assert!(message.contains("bc[3].group"), "{message}");

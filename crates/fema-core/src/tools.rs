@@ -272,7 +272,10 @@ impl ToolPaths {
                     return Ok(format!("OpenFOAM {version}"));
                 }
                 let bashrc = self.openfoam_bashrc.as_deref().unwrap_or(Path::new(""));
-                let script = format!("source {} && foamVersion", shell_quote(bashrc));
+                let script = format!(
+                    "source {} && foamVersion",
+                    crate::process::shell_quote(bashrc)
+                );
                 let mut cmd = Command::new("bash");
                 cmd.arg("-c").arg(&script);
                 probe_cmd(meta, cmd, &format!("bash -c {:?}", script))
@@ -428,15 +431,6 @@ fn expand_tilde(path: &Path) -> PathBuf {
         Some(home) if !home.as_os_str().is_empty() => home.join(rest),
         _ => path.to_path_buf(),
     }
-}
-
-/// Single-quotes a path for `bash -c` (POSIX-ish safety, no `~` expansion).
-fn shell_quote(path: &Path) -> String {
-    let text = path.display().to_string();
-    if text.is_empty() {
-        return "''".to_owned();
-    }
-    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 // ------------------------------------------------------------ version run ---
@@ -788,15 +782,6 @@ mod tests {
         assert!(parse_ccx_version("ccx").is_none());
         assert!(parse_ccx_version("ccx_2").is_none());
         assert!(parse_ccx_version("other").is_none());
-    }
-
-    #[test]
-    fn shell_quote_escapes() {
-        assert_eq!(
-            shell_quote(Path::new("/usr/lib/openfoam/openfoam2412/etc/bashrc")),
-            "'/usr/lib/openfoam/openfoam2412/etc/bashrc'"
-        );
-        assert_eq!(shell_quote(Path::new("it's")), r"'it'\''s'");
     }
 
     #[test]

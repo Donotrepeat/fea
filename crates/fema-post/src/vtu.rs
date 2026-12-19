@@ -209,13 +209,13 @@ pub fn write_result_set_vtk(
     let vtk_dir = dir.path("vtk");
     std::fs::create_dir_all(&vtk_dir).map_err(|e| VtkError::io(&vtk_dir, e))?;
 
-    let mut used_step_stems = BTreeSet::new();
+    let mut used_stems = BTreeSet::new();
     let mut written = Vec::new();
     let mut pvd_entries: Vec<(f64, String)> = Vec::with_capacity(rs.steps.len());
 
     for (index, step) in rs.steps.iter().enumerate() {
         let (point_fields, cell_fields) = split_step_fields(&rs.mesh, &step.fields)?;
-        let stem = unique_stem(sanitize(&step.id), &mut used_step_stems);
+        let stem = unique_stem(sanitize(&step.id), &mut used_stems);
         let rel = format!("vtk/{stem}.vtu");
         let path = dir.path(&rel);
         match &rs.mesh {
@@ -228,7 +228,10 @@ pub fn write_result_set_vtk(
         }
         written.push(rel.clone());
         // PVD timestep: physical time when the step has one, else the index.
-        pvd_entries.push((step.time.unwrap_or(index as f64), rel));
+        // The `file` attribute must be relative to the `.pvd` file's own
+        // directory (`vtk/`), not the results root — ParaView resolves it
+        // that way, so a root-relative path would double the `vtk/` prefix.
+        pvd_entries.push((step.time.unwrap_or(index as f64), format!("{stem}.vtu")));
     }
 
     if rs.steps.len() > 1 {
@@ -238,12 +241,11 @@ pub fn write_result_set_vtk(
     }
 
     if let ResultMesh::Unstructured { patches, .. } = &rs.mesh {
-        let mut used_patch_stems = BTreeSet::new();
         for patch in patches {
-            let stem = unique_stem(
-                format!("patch_{}", sanitize(&patch.name)),
-                &mut used_patch_stems,
-            );
+            // Same stem namespace as the step files above: a step id like
+            // `patch_inlet` and a patch named `inlet` must not silently
+            // overwrite each other's `vtk/patch_inlet.vtu`.
+            let stem = unique_stem(format!("patch_{}", sanitize(&patch.name)), &mut used_stems);
             let rel = format!("vtk/{stem}.vtu");
             let point_refs: Vec<&Field> = patch.point_fields.iter().collect();
             let cell_refs: Vec<&Field> = patch.cell_fields.iter().collect();

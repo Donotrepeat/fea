@@ -42,6 +42,12 @@
 //!   panel edits the `[cfd]` settings, while CFD validation, the Run CFD job
 //!   and the residual plot live in [`crate::panels::cfd`] (M5-19). For CFD
 //!   analyses the tree-selection property host shows both panels together.
+//! - **Run wiring.** The **Solve…** / **Report…** buttons start
+//!   [`JobKind::Solve`] / [`JobKind::Report`] background jobs on the saved
+//!   case file through the shared job system ([`crate::jobs`]), exactly like
+//!   the mesh and CFD panels. Blocked buttons explain why (busy job slot,
+//!   unsaved document, unsaved edits) through the
+//!   [`solve_run_blocker`]/[`report_run_blocker`] pattern.
 //! - **Property panel docking.** This panel is mounted by the
 //!   tree-selection-driven host in [`crate::panels::properties`] (W10-1): it
 //!   opens when the model tree's Analysis item is selected (and the CFD
@@ -57,7 +63,11 @@ use fema_core::case::{
     TurbulenceModel, ValidationReport,
 };
 use fema_core::ids::Vec3;
+use fema_core::progress::LogLevel;
 
+use fema_pipeline::RunOptions;
+
+use crate::jobs::{self, JobKind};
 use crate::panels::common::{self, combo, diagnostic_line, drag};
 use crate::panels::materials::refresh_validation;
 use crate::state::AppState;
@@ -527,6 +537,83 @@ pub fn panel_diagnostics(report: &ValidationReport) -> Vec<&Diagnostic> {
 }
 
 // ---------------------------------------------------------------------------
+// Background-job wiring (the Solve/Report run section)
+// ---------------------------------------------------------------------------
+
+/// Why the "Solve…" action is unavailable, or `None` when ready to start.
+///
+/// Mirrors the mesh/CFD blocker pattern: a busy job slot, an unsaved
+/// document and unsaved edits each block the run with an explaining message
+/// (the job reads the saved case file, so stale edits would be ignored).
+#[must_use]
+pub fn solve_run_blocker(state: &AppState) -> Option<String> {
+    if state.jobs.is_busy() {
+        return Some("A background job is already running — wait or cancel it first.".to_owned());
+    }
+    if state.case_path.is_none() {
+        return Some("Save the case to a file before solving.".to_owned());
+    }
+    if state.dirty {
+        return Some(
+            "Save the case before solving — the job reads the saved case file.".to_owned(),
+        );
+    }
+    None
+}
+
+/// Why the "Report…" action is unavailable, or `None` when ready to start.
+#[must_use]
+pub fn report_run_blocker(state: &AppState) -> Option<String> {
+    if state.jobs.is_busy() {
+        return Some("A background job is already running — wait or cancel it first.".to_owned());
+    }
+    if state.case_path.is_none() {
+        return Some("Save the case to a file before generating the report.".to_owned());
+    }
+    if state.dirty {
+        return Some(
+            "Save the case before generating the report — the job reads the saved case file."
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// Starts the structural/thermal analysis pipeline as a background
+/// [`JobKind::Solve`] job (the same job system the CFD panel uses). Results
+/// load automatically when the job finishes ([`crate::jobs::apply_done`]).
+///
+/// # Errors
+/// The blocker message when the case is unsaved/dirty or a job is running,
+/// or the job-start refusal.
+pub fn start_solve_job(state: &mut AppState) -> Result<(), String> {
+    if let Some(blocker) = solve_run_blocker(state) {
+        return Err(blocker);
+    }
+    let Some(path) = state.case_path.clone() else {
+        return Err("Save the case to a file before solving.".to_owned());
+    };
+    jobs::start(JobKind::Solve, &path, &RunOptions::default(), state)
+}
+
+/// Starts the pipeline through report generation as a background
+/// [`JobKind::Report`] job; the results (including the report) load
+/// automatically when the job finishes.
+///
+/// # Errors
+/// The blocker message when the case is unsaved/dirty or a job is running,
+/// or the job-start refusal.
+pub fn start_report_job(state: &mut AppState) -> Result<(), String> {
+    if let Some(blocker) = report_run_blocker(state) {
+        return Err(blocker);
+    }
+    let Some(path) = state.case_path.clone() else {
+        return Err("Save the case to a file before generating the report.".to_owned());
+    };
+    jobs::start(JobKind::Report, &path, &RunOptions::default(), state)
+}
+
+// ---------------------------------------------------------------------------
 // egui rendering
 // ---------------------------------------------------------------------------
 
@@ -541,6 +628,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     kind_notes(ui, state);
     kind_subforms(ui, state, &mut edited);
     solver_section(ui, state, &mut edited);
+    run_section(ui, state);
 
     let lines: Vec<(Severity, String)> =
         state.validation.as_ref().map_or_else(Vec::new, |report| {
@@ -561,6 +649,78 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     // hook here (the M4-12 materials-panel pattern).
     if edited {
         refresh_validation(state);
+    }
+}
+
+/// Solve/Report run controls with the mesh/CFD blocker pattern: disabled
+/// buttons explain why, and a running job shows its spinner + progress.
+fn run_section(ui: &mut Ui, state: &mut AppState) {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.strong("Run");
+
+    let solve_blocker = solve_run_blocker(state);
+    let report_blocker = report_run_blocker(state);
+    ui.horizontal(|ui| {
+        let solve = ui.add_enabled(solve_blocker.is_none(), egui::Button::new("Solve…"));
+        let solve = if let Some(blocker) = &solve_blocker {
+            solve.on_disabled_hover_text(blocker.clone())
+        } else {
+            solve.on_hover_text(
+                "Run the analysis pipeline as a background job; results load \
+                 automatically when it finishes.",
+            )
+        };
+        if solve.clicked()
+            && let Err(error) = start_solve_job(state)
+        {
+            state.push_log(LogLevel::Warn, "analysis", error);
+        }
+
+        let report = ui.add_enabled(report_blocker.is_none(), egui::Button::new("Report…"));
+        let report = if let Some(blocker) = &report_blocker {
+            report.on_disabled_hover_text(blocker.clone())
+        } else {
+            report.on_hover_text(
+                "Run the pipeline through report generation as a background job; \
+                 the results and report load automatically when it finishes.",
+            )
+        };
+        if report.clicked()
+            && let Err(error) = start_report_job(state)
+        {
+            state.push_log(LogLevel::Warn, "analysis", error);
+        }
+    });
+    // Blocked buttons must explain why (also inline, not only in the hover).
+    if let Some(blocker) = solve_blocker {
+        ui.label(
+            egui::RichText::new(format!("Solve: {blocker}"))
+                .weak()
+                .small(),
+        );
+    }
+    if let Some(blocker) = report_blocker {
+        ui.label(
+            egui::RichText::new(format!("Report: {blocker}"))
+                .weak()
+                .small(),
+        );
+    }
+
+    if state.jobs.is_busy() {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            match &state.jobs.progress {
+                Some((message, fraction)) => {
+                    ui.label(format!("{message} ({:.0}%)", fraction * 100.0));
+                }
+                None => {
+                    ui.label("background job running…");
+                }
+            }
+        });
     }
 }
 
@@ -2076,6 +2236,65 @@ mod tests {
                 .iter()
                 .all(|d| !d.path.starts_with("time")),
             "the [time] errors must clear once the table is valid:\n{report}"
+        );
+    }
+
+    /// The Solve…/Report… buttons exist in the panel and are blocked with an
+    /// inline explanation while the document is unsaved; the headless render
+    /// drives `show` through `panels::common::render_texts`.
+    #[test]
+    fn run_section_renders_solve_and_report_buttons_with_blockers() {
+        let mut state = fixture_state();
+
+        // Unsaved document: both buttons are blocked with a message that
+        // names the reason and the fix.
+        assert!(solve_run_blocker(&state).is_some_and(|m| m.contains("Save the case")));
+        assert!(report_run_blocker(&state).is_some_and(|m| m.contains("Save the case")));
+        let texts = crate::panels::common::render_texts(&mut state, 320.0, 600.0, show);
+        assert!(
+            texts.iter().any(|text| text.contains("Solve…")),
+            "the Solve… button must render: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("Report…")),
+            "the Report… button must render: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Solve: Save the case")),
+            "the blocker must be visible inline: {texts:?}"
+        );
+
+        // Saved and clean: both blockers clear.
+        state.case_path = Some(std::path::PathBuf::from("/tmp/case.toml"));
+        state.dirty = false;
+        assert_eq!(solve_run_blocker(&state), None);
+        assert_eq!(report_run_blocker(&state), None);
+        let texts = crate::panels::common::render_texts(&mut state, 320.0, 600.0, show);
+        assert!(
+            !texts.iter().any(|text| text.contains("Solve: ")),
+            "no inline blocker once saved: {texts:?}"
+        );
+
+        // A busy job slot and a dirty document block both actions again.
+        state.jobs.kind = Some(crate::jobs::JobKind::Mesh);
+        assert!(
+            solve_run_blocker(&state).is_some_and(|m| m.contains("already running")),
+            "a busy job slot blocks Solve"
+        );
+        assert!(
+            report_run_blocker(&state).is_some_and(|m| m.contains("already running")),
+            "a busy job slot blocks Report"
+        );
+        state.jobs.kind = None;
+        state.dirty = true;
+        assert!(
+            solve_run_blocker(&state).is_some_and(|m| m.contains("Save the case before solving"))
+        );
+        assert!(
+            report_run_blocker(&state)
+                .is_some_and(|m| m.contains("Save the case before generating the report"))
         );
     }
 

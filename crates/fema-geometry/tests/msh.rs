@@ -216,6 +216,112 @@ fn box_mesh_round_trips_through_the_writer() {
     );
 }
 
+/// Two-volume mesh: each volume's `$Entities` line lists only the faces that
+/// actually bound it (from the tri→tet linkage), not every face tag —
+/// otherwise `model_from_msh` would report every face adjacent to every
+/// volume.
+#[test]
+fn writer_lists_only_the_faces_bounding_each_volume() {
+    // Split a 2×1×1 box into two volumes at x = 0.5 by relabelling
+    // `tet_volume` by tet centroid.
+    let mut mesh = box_mesh(&BoxMeshSpec {
+        min: [0.0, 0.0, 0.0],
+        max: [1.0, 1.0, 1.0],
+        divisions: [2, 1, 1],
+    });
+    for (i, tet) in mesh.tets.iter().enumerate() {
+        let centroid_x = tet.iter().map(|&n| mesh.nodes[n as usize][0]).sum::<f64>() / 10.0;
+        mesh.tet_volume[i] = if centroid_x < 0.5 { 1 } else { 2 };
+    }
+    // Face classification by tri centroid x: the x=0 face belongs to the
+    // left volume only, the x=1 face to the right volume only, the four
+    // side faces to both.
+    let face_tags = mesh.face_tags();
+    let face_x = |tag: EntityTag| {
+        let xs: Vec<f64> = mesh
+            .tris
+            .iter()
+            .zip(&mesh.tri_face)
+            .filter(|&(_, t)| *t == tag)
+            .flat_map(|(tri, _)| tri.iter().map(|&n| mesh.nodes[n as usize][0]))
+            .collect::<Vec<f64>>();
+        xs.iter().sum::<f64>() / xs.len() as f64
+    };
+    let left_face = face_tags
+        .iter()
+        .copied()
+        .find(|&t| face_x(t) < 0.1)
+        .unwrap();
+    let right_face = face_tags
+        .iter()
+        .copied()
+        .find(|&t| face_x(t) > 0.9)
+        .unwrap();
+
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("two-volumes.msh");
+    write_msh_tet10(&mesh, &path).expect("the writer succeeds");
+    let text = std::fs::read_to_string(&path).expect("read back");
+
+    // Volume lines are the last two lines of the $Entities body.
+    let body = text
+        .split("$Entities")
+        .nth(1)
+        .expect("$Entities section")
+        .split("$EndEntities")
+        .next()
+        .expect("section end");
+    let lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let volume_lines: Vec<(EntityTag, Vec<EntityTag>)> = lines[lines.len() - 2..]
+        .iter()
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let tag: EntityTag = fields[0].parse().expect("volume tag");
+            // [tag, 6 bbox numbers, "0", count, tags…]
+            let faces: Vec<EntityTag> = fields[9..]
+                .iter()
+                .map(|f| f.parse().expect("face tag"))
+                .collect();
+            assert_eq!(
+                fields[8].parse::<usize>().expect("face count"),
+                faces.len(),
+                "the declared face count matches the listed tags"
+            );
+            (tag, faces)
+        })
+        .collect();
+    assert_eq!(volume_lines.len(), 2, "two volume entities");
+
+    let volume_one = volume_lines
+        .iter()
+        .find(|(tag, _)| *tag == 1)
+        .expect("volume 1 line");
+    let volume_two = volume_lines
+        .iter()
+        .find(|(tag, _)| *tag == 2)
+        .expect("volume 2 line");
+    assert!(
+        volume_one.1.contains(&left_face) && !volume_one.1.contains(&right_face),
+        "volume 1 must list the x=0 face and not the x=1 face"
+    );
+    assert!(
+        volume_two.1.contains(&right_face) && !volume_two.1.contains(&left_face),
+        "volume 2 must list the x=1 face and not the x=0 face"
+    );
+    let side_tags: Vec<EntityTag> = face_tags
+        .iter()
+        .copied()
+        .filter(|&t| t != left_face && t != right_face)
+        .collect();
+    for side in side_tags {
+        assert!(volume_one.1.contains(&side) && volume_two.1.contains(&side));
+    }
+}
+
 #[test]
 fn writer_converts_tet10_back_to_gmsh_order() {
     let mesh = box_mesh(&BoxMeshSpec {

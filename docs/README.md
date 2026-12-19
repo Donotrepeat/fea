@@ -96,19 +96,27 @@ flowchart BT
   fem[fema-fem] --> core
   post[fema-post] --> core & fem
   geometry[fema-geometry] --> core
-  mesh[fema-mesh] --> core & geometry & fem
-  structural[fema-structural] --> core & fem & post
-  thermal[fema-thermal] --> core & fem & post
+  mesh[fema-mesh] --> core & geometry & fem & post
+  structural[fema-structural] --> core & fem & mesh & post
+  thermal[fema-thermal] --> core & fem & post & structural
   cfd[fema-cfd] --> core & geometry & post
-  report[fema-report] --> core & post & mesh
+  report[fema-report] --> core & post
   pipeline[fema-pipeline] --> core & geometry & mesh & structural & thermal & cfd & post & report
-  gui[fema-gui] --> pipeline & post & geometry & core
-  cli[fema-cli] --> pipeline & core & gui & post
+  gui[fema-gui] --> pipeline & post & geometry & core & mesh & cfd
+  cli[fema-cli] --> pipeline & core & gui & post & geometry
   testkit[fema-testkit] --> core
-  validation[fema-validation] --> testkit & structural & thermal & cfd & pipeline
+  validation[fema-validation] --> testkit & core & geometry & mesh & structural & thermal & cfd & pipeline & post
 ```
-(`fema-cli → fema-gui` is behind the default cargo feature `gui`; `fema-cli → fema-post`
-is for CLI summary/quality-report printing of `Summary`/`MeshQualityReport`.)
+(Kept in sync with the `Cargo.toml`s — regenerate it from `cargo metadata` when a
+crate gains or loses a dependency. `fema-testkit` is additionally a
+**dev**-dependency of every crate with tests. `fema-cli → fema-gui` is behind
+the default cargo feature `gui`; `fema-cli → fema-post` is for CLI
+summary/quality-report printing of `Summary`/`MeshQualityReport`.
+`fema-mesh → fema-post` exists because `MeshQualityReport` lives in
+`fema_post::summary` (its type home, contracts §12), and
+`fema-structural → fema-mesh` feeds element quality into
+`static_result_set`. `fema-report` used to declare `fema-mesh` and
+`fema-cli` used to declare `fema-cfd`; both were unused and removed.)
 
 ### Recommended external crates (pin these in `[workspace.dependencies]`)
 

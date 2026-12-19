@@ -1213,6 +1213,34 @@ fn transient_cfd_requires_a_time_table() {
 }
 
 #[test]
+fn transient_cfd_time_contents_are_validated_like_thermal() {
+    // The shared [time] rules must apply to CFD too, not only thermal.
+    let mut case = cfd();
+    case.case.analysis = AnalysisKind::CfdIncompressibleTransient;
+    case.time = Some(TimeSpec {
+        initial_temperature: None,
+        end: 0.0,
+        step: -1.0,
+        scheme: TimeScheme::BackwardEuler,
+        output_times: vec![0.0],
+        output_every: None,
+        write_interval: Some(0.0),
+        max_courant: Some(-1.0),
+    });
+    let report = validate(&case);
+    assert_eq!(
+        paths(&report),
+        vec![
+            "time.end".to_owned(),
+            "time.step".to_owned(),
+            "time.output_times[0]".to_owned(),
+            "time.write_interval".to_owned(),
+            "time.max_courant".to_owned(),
+        ]
+    );
+}
+
+#[test]
 fn compressible_inlets_need_a_temperature() {
     let mut case = cfd();
     case.case.analysis = AnalysisKind::CfdCompressibleSteady;

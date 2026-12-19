@@ -40,6 +40,19 @@ fn one_tet_mesh() -> Mesh {
     }
 }
 
+/// `one_tet_mesh` plus one linked boundary triangle (the face spanned by
+/// corners 1-2-3), so the store's linkage arrays are non-empty.
+fn linked_one_tet_mesh() -> Mesh {
+    let mut mesh = one_tet_mesh();
+    mesh.tris = vec![[1, 2, 3, 5, 9, 8]];
+    mesh.tri_face = vec![0];
+    mesh.tri_parent = vec![fema_core::mesh::TriParent {
+        tet: 0,
+        local_face: 0,
+    }];
+    mesh
+}
+
 fn node_positions(n: usize, offset: f64) -> Vec<Vec3> {
     (0..n)
         .map(|i| {
@@ -347,6 +360,56 @@ fn truncated_field_file_is_a_format_error_naming_the_file() {
     assert!(
         message.contains("fields/static/von_mises.f64"),
         "error must name the file, got: {message}"
+    );
+    assert!(matches!(err, fema_post::StoreError::Format(_)));
+}
+
+#[test]
+fn tri_parent_referencing_a_missing_tet_is_a_format_error() {
+    // A corrupt or mesh-mismatched tri_parent.u32 must be rejected at read
+    // time, not panic later when a consumer indexes mesh.tets by parent.
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = ResultsDir::create(&tmp.path().join("demo.results")).expect("create");
+    let mesh = linked_one_tet_mesh();
+    dir.write_mesh(&mesh).expect("write mesh");
+
+    let file = dir.path("mesh/tri_parent.u32");
+    let bytes = std::fs::read(&file).expect("read tri_parent");
+    assert!(bytes.len() >= 4, "one tet ⇒ at least one tri parent pair");
+    // Overwrite the first parent's tet index with an out-of-range value
+    // (little-endian u32 = 999).
+    let mut corrupted = bytes;
+    corrupted[0..4].copy_from_slice(&999u32.to_le_bytes());
+    std::fs::write(&file, &corrupted).expect("corrupt tri_parent");
+
+    let err = dir
+        .read_mesh()
+        .expect_err("an out-of-range parent must fail");
+    let message = err.to_string();
+    assert!(
+        message.contains("mesh/tri_parent.u32"),
+        "error must name the file, got: {message}"
+    );
+    assert!(matches!(err, fema_post::StoreError::Format(_)));
+}
+
+#[test]
+fn unlinked_mesh_is_rejected_at_write_time() {
+    // A mesh with boundary triangles but no tri_parent linkage cannot be
+    // read back; the store must refuse to write it instead of producing an
+    // unreadable directory.
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = ResultsDir::create(&tmp.path().join("demo.results")).expect("create");
+    let mut mesh = linked_one_tet_mesh();
+    mesh.tri_parent.clear();
+
+    let err = dir
+        .write_mesh(&mesh)
+        .expect_err("an unlinked mesh must fail");
+    let message = err.to_string();
+    assert!(
+        message.contains("tri_parent") && message.contains("normalize"),
+        "error must name the array and the remedy, got: {message}"
     );
     assert!(matches!(err, fema_post::StoreError::Format(_)));
 }

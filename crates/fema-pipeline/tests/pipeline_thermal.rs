@@ -344,6 +344,28 @@ fn transient_thermal_writes_pvd_snapshots_and_probe_histories() {
     let results = dir.path().join("thermal-transient.results");
     assert_eq!(outcome.results_dir, results);
 
+    // Exact stage list: probe resolution is reported as progress inside the
+    // solver's own stage events — a probed run must record exactly the same
+    // stages as an unprobed one, with no nested/duplicated `Solve` entry
+    // (which would double-count the solve time in `stage_times`).
+    let stages: Vec<Stage> = outcome
+        .stage_times
+        .iter()
+        .map(|&(stage, _)| stage)
+        .collect();
+    assert_eq!(
+        stages,
+        vec![
+            Stage::LoadCase,
+            Stage::Mesh,
+            Stage::Assemble,
+            Stage::Solve,
+            Stage::PostProcess,
+            Stage::WriteResults,
+        ],
+        "probed transient runs record the unprobed stage list exactly"
+    );
+
     // Snapshots at t = 0 plus the two explicit output times (10 s, 30 s).
     assert!(!results.join("vtk/final.vtu").exists());
     for index in 0..3 {
@@ -431,7 +453,27 @@ fn transient_thermal_writes_pvd_snapshots_and_probe_histories() {
     let Summary::Thermal(outcome_summary) = outcome_summary else {
         panic!("expected Thermal outcome summary, got {outcome_summary:?}");
     };
-    assert_eq!(outcome_summary.probes, summary.probes);
+    // The summary returned to the caller matches what was stored. The
+    // comparison allows a 1-ULP difference per value: the summary.json
+    // *text* is written exactly (serde's f64 serializer emits the
+    // shortest round-trip repr), but serde_json's *parser* can land one
+    // ULP off the correctly-rounded value for some 17-digit decimals
+    // (std's parser is exact — verified against
+    // `"…".parse::<f64>()`), so a bit-exact read-back is not guaranteed.
+    assert_eq!(outcome_summary.probes.len(), summary.probes.len());
+    for (a, b) in outcome_summary.probes.iter().zip(&summary.probes) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.point, b.point);
+        assert_eq!(a.times, b.times);
+        assert_eq!(a.values.len(), b.values.len());
+        for (x, y) in a.values.iter().zip(&b.values) {
+            assert!(
+                x.to_bits().abs_diff(y.to_bits()) <= 1,
+                "probe '{}' value {x} vs stored {y}: more than one ULP apart",
+                a.name
+            );
+        }
+    }
     assert_eq!(outcome_summary.transient, summary.transient);
 }
 

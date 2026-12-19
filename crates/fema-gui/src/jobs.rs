@@ -13,7 +13,10 @@
 //!
 //! Only one job runs at a time: [`start`] refuses a second start while
 //! [`JobState::kind`] is `Some` and surfaces the refusal through
-//! [`JobState::toast`].
+//! [`JobState::toast`]. [`start_report_image`] runs the "Use in report"
+//! variant of [`JobKind::Report`]: it embeds a captured viewport PNG into an
+//! existing results directory and regenerates the report there instead of
+//! re-running the pipeline.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -147,6 +150,19 @@ pub struct JobOutput {
     pub summary: Option<Summary>,
     /// Geometry model produced by an [`JobKind::ImportGeometry`] job.
     pub geometry: Option<Arc<GeometryModel>>,
+}
+
+/// Payload of a [`JobKind::Report`] job that regenerates the report from an
+/// existing results directory with a fresh embedded viewport image (the
+/// "Use in report" action, M4-25): instead of re-running the pipeline, the
+/// worker only writes the PNG and re-renders the report
+/// ([`crate::export::use_in_report_with_context`]).
+#[derive(Debug, Clone)]
+struct ReportImageJob {
+    /// Captured viewport PNG (owned copy — no GUI state crosses the border).
+    png: Vec<u8>,
+    /// Loaded results directory to embed the image into.
+    results_dir: PathBuf,
 }
 
 /// State of the background job system (contracts §16 `jobs: JobState`).
@@ -348,6 +364,10 @@ struct Worker {
     cancel: Arc<CancelToken>,
     tx: Sender<JobEvent>,
     repaint: Option<EguiContext>,
+    /// Set only by [`start_report_image`]: turns a [`JobKind::Report`] job
+    /// into a report regeneration from existing results instead of a full
+    /// pipeline run.
+    report_image: Option<ReportImageJob>,
 }
 
 impl Worker {
@@ -373,9 +393,10 @@ impl Worker {
         } else {
             match self.kind {
                 JobKind::ImportGeometry => run_geometry_import(&self.case_path, &ctx),
-                JobKind::Mesh | JobKind::Solve | JobKind::Report => {
-                    run_pipeline(self.kind, &self.case_path, &self.opts, &ctx)
-                }
+                JobKind::Mesh | JobKind::Solve | JobKind::Report => match self.report_image {
+                    Some(report) => run_report_regeneration(report, &ctx),
+                    None => run_pipeline(self.kind, &self.case_path, &self.opts, &ctx),
+                },
             }
         };
         sink.send(JobEvent::Done(result));
@@ -587,6 +608,38 @@ fn run_geometry_import(case_path: &Path, ctx: &RunContext) -> JobResult {
     }
 }
 
+/// Regenerates the report of an existing results directory with a fresh
+/// embedded viewport image (the "Use in report" job, M4-25): writes the PNG
+/// under `report/images/` and re-renders the report without re-running the
+/// pipeline. The completion log line names the regenerated report path.
+fn run_report_regeneration(job: ReportImageJob, ctx: &RunContext) -> JobResult {
+    match crate::export::use_in_report_with_context(&job.results_dir, &job.png, ctx) {
+        Ok(report) => {
+            if ctx.is_cancelled() {
+                return JobResult::Cancelled;
+            }
+            ctx.log(
+                LogLevel::Info,
+                "report",
+                format!(
+                    "regenerated report {} (viewport image embedded)",
+                    report.display()
+                ),
+            );
+            // No pipeline outputs: the results are already loaded; the
+            // report files were refreshed on disk.
+            JobResult::Completed(Box::default())
+        }
+        Err(err) => {
+            if ctx.is_cancelled() {
+                JobResult::Cancelled
+            } else {
+                JobResult::Failed(err.to_string())
+            }
+        }
+    }
+}
+
 /// Starts a background job on `case_path` and installs its event receiver in
 /// `state.jobs`.
 ///
@@ -623,17 +676,12 @@ pub fn start(
 
     let (tx, rx) = unbounded();
     let cancel = Arc::new(CancelToken::new());
-    state.jobs.kind = Some(kind);
-    state.jobs.progress = Some((format!("{} ...", kind.label()), 0.0));
-    state.jobs.stage = None;
-    state.jobs.toast = None;
-    state.jobs.residuals.clear();
-    state.jobs.cancel = Arc::clone(&cancel);
-    state.jobs.events = rx;
-    state.push_log(
-        LogLevel::Info,
-        "jobs",
-        format!("starting {} job for {}", kind.label(), case_path.display()),
+    install_job(
+        kind,
+        case_path.display().to_string(),
+        rx,
+        Arc::clone(&cancel),
+        state,
     );
 
     let worker = Worker {
@@ -644,7 +692,92 @@ pub fn start(
         cancel,
         tx,
         repaint: state.jobs.repaint.clone(),
+        report_image: None,
     };
+    spawn_worker(worker, state)
+}
+
+/// Starts a background [`JobKind::Report`] job that embeds a fresh viewport
+/// PNG into the loaded results directory's report and regenerates the report
+/// (the "Use in report" action, M4-25). The capture itself stays on the UI
+/// thread (it renders through the shared offscreen renderer); the PNG write
+/// and the Typst report rendering happen on the worker so the UI never
+/// freezes. On completion the log panel records the regenerated report path.
+///
+/// # Errors
+/// Returns the refusal message when `png` is empty, a job is already
+/// running, or the worker thread cannot be spawned.
+pub fn start_report_image(
+    png: Vec<u8>,
+    results_dir: &Path,
+    state: &mut AppState,
+) -> Result<(), String> {
+    if png.is_empty() {
+        let message = "the viewport image is empty; nothing to use in the report".to_owned();
+        state.jobs.toast = Some(message.clone());
+        state.push_log(LogLevel::Warn, "jobs", message.clone());
+        return Err(message);
+    }
+    if let Some(running) = state.jobs.kind {
+        let message = format!(
+            "a {} job is already running — cancel it before starting {}",
+            running.label(),
+            JobKind::Report.label()
+        );
+        state.jobs.toast = Some(message.clone());
+        state.push_log(LogLevel::Warn, "jobs", message.clone());
+        return Err(message);
+    }
+
+    let (tx, rx) = unbounded();
+    let cancel = Arc::new(CancelToken::new());
+    let subject = format!("{} (viewport image)", results_dir.display());
+    install_job(JobKind::Report, subject, rx, Arc::clone(&cancel), state);
+
+    let worker = Worker {
+        kind: JobKind::Report,
+        // The stored case inside the results directory is what the report
+        // regeneration reads; keep it for the worker's log/test paths.
+        case_path: results_dir.join("case.toml"),
+        opts: RunOptions::default(),
+        tools: state.tools.clone(),
+        cancel,
+        tx,
+        repaint: state.jobs.repaint.clone(),
+        report_image: Some(ReportImageJob {
+            png,
+            results_dir: results_dir.to_path_buf(),
+        }),
+    };
+    spawn_worker(worker, state)
+}
+
+/// Installs a freshly started job into [`JobState`] (single writer: the
+/// frame loop) and logs the start line.
+fn install_job(
+    kind: JobKind,
+    subject: String,
+    events: Receiver<JobEvent>,
+    cancel: Arc<CancelToken>,
+    state: &mut AppState,
+) {
+    state.jobs.kind = Some(kind);
+    state.jobs.progress = Some((format!("{} ...", kind.label()), 0.0));
+    state.jobs.stage = None;
+    state.jobs.toast = None;
+    state.jobs.residuals.clear();
+    state.jobs.cancel = cancel;
+    state.jobs.events = events;
+    state.push_log(
+        LogLevel::Info,
+        "jobs",
+        format!("starting {} job for {subject}", kind.label()),
+    );
+}
+
+/// Spawns `worker` and maps a spawn failure to the refused-start state.
+fn spawn_worker(worker: Worker, state: &mut AppState) -> Result<(), String> {
+    let kind = worker.kind;
     let spawn = std::thread::Builder::new()
         .name(format!("fema-job-{}", kind.slug()))
         .spawn(move || worker.run());

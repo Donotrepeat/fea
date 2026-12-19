@@ -577,18 +577,20 @@ fn not_positive_definite(err: SolverError) -> ThermalError {
 /// Maps a Cholesky failure of the *Newton* tangent `K + J_rad(T_k)` to a
 /// thermal error (contracts §11).
 ///
-/// When radiation is active the pre-scan guarantees an anchor (a fixed
-/// temperature, convection or active radiation BC), so a
-/// `NotPositiveDefinite` failure here is not an underconstrained model — it
-/// points at a NaN-poisoned tangent instead. The message names the Newton
-/// iteration and the suspicion; every other solver error passes through
+/// When radiation is active the pre-scan guarantees a **global** anchor (a
+/// fixed temperature, convection or active radiation BC), so a
+/// `NotPositiveDefinite` failure here is not an underconstrained model —
+/// but the anchor may still be missing on one *connected component* of the
+/// mesh (a floating sub-body nothing pins). The message names the Newton
+/// iteration and both suspicions; every other solver error passes through
 /// unchanged.
 fn newton_not_positive_definite(err: SolverError, iteration: u32) -> ThermalError {
     match err {
         SolverError::NotPositiveDefinite => ThermalError::Solver(SolverError::Other(format!(
-            "newton iteration {iteration}: K + J_rad is not positive definite \
-             (the radiation tangent is probably poisoned by a non-finite \
-             temperature)"
+            "newton iteration {iteration}: K + J_rad is not positive definite — either a \
+             non-finite temperature poisoned the radiation tangent, or a disconnected \
+             sub-body of the mesh carries no temperature anchor (every connected \
+             component needs a fixed temperature, convection or radiation BC)"
         ))),
         other => other.into(),
     }

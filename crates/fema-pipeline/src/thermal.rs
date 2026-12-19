@@ -96,10 +96,12 @@ pub(crate) fn run_thermal(
     }
 }
 
-/// Validates probes (when the case has any) and then runs `solve` inside a
-/// [`Stage::Solve`] progress wrapper so an out-of-body probe still gets
-/// stage start/finish context. Cases without probes call `solve` directly,
-/// keeping the stage sequence of unprobed runs unchanged.
+/// Validates probes (when the case has any) before the solve and reports
+/// the resolution as a progress line. Cases without probes call `solve`
+/// directly, keeping the stage sequence of unprobed runs unchanged. The
+/// probe check never *wraps* the solve in a stage event: the solvers emit
+/// their own `Assemble`/`Solve` events inside, and a wrapper here would
+/// nest/duplicate them (double-counting the solve time in `stage_times`).
 fn with_probe_check<T>(
     p: &Prepared,
     input: &FemInput<'_>,
@@ -109,14 +111,13 @@ fn with_probe_check<T>(
     if input.case.probes.is_empty() {
         return solve();
     }
-    ctx.stage_with_summary(Stage::Solve, || {
-        let result = validate_probes(input, p.mesh.as_ref(), &p.case.path).and_then(|()| solve());
-        let summary = match &result {
-            Ok(_) => Some(format!("{} probes resolved", input.case.probes.len())),
-            Err(err) => Some(format!("failed: {err}")),
-        };
-        (result, summary)
-    })
+    validate_probes(input, p.mesh.as_ref(), &p.case.path)?;
+    ctx.progress(
+        Stage::Solve,
+        None,
+        format!("{} probes resolved", input.case.probes.len()),
+    );
+    solve()
 }
 
 /// Shared post-solve tail of both thermal arms: [`StopAfter::Solve`] stops

@@ -11,11 +11,14 @@ workspace = true
 [dependencies]
 fema-core.workspace = true
 fema-post.workspace = true
-fema-mesh.workspace = true
 minijinja.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 png.workspace = true
+# Not referenced in code: this pins the flate2 backend to zlib-rs for the
+# whole crate graph (see the comment on `flate2` in the workspace
+# Cargo.toml) so `png` encoder output — and thus the report snapshot bytes —
+# is identical with and without the `pdf` feature. Do not remove.
 flate2.workspace = true
 base64.workspace = true
 chrono.workspace = true

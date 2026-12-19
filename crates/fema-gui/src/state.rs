@@ -9,7 +9,7 @@
 //! and populated by the background job frame loop when a Mesh/Solve/Report
 //! job finishes (`jobs::apply_done`), then cleared by `clear_derived`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -90,8 +90,10 @@ pub struct AppState {
     pub results: Option<LoadedResults>,
     /// Background job state (M4-16).
     pub jobs: JobState,
-    /// Bounded log-panel history (most recent last).
-    pub log: Vec<LogLine>,
+    /// Bounded log-panel history (most recent last), as a ring buffer so
+    /// [`AppState::push_log`] appends in O(1) — the solver streams one line
+    /// per iteration through it.
+    pub log: VecDeque<LogLine>,
     /// Whether the log panel auto-scrolls to the newest line (M4-16,
     /// additive to §16).
     pub log_auto_scroll: bool,
@@ -516,7 +518,7 @@ impl AppState {
             view: ViewSettings::default(),
             results: None,
             jobs: JobState::default(),
-            log: Vec::new(),
+            log: VecDeque::new(),
             log_auto_scroll: true,
             validation: None,
             tool_status: Vec::new(),
@@ -556,7 +558,9 @@ impl AppState {
     }
 
     /// Appends one line to the log-panel history, dropping the oldest lines
-    /// beyond [`MAX_LOG_LINES`].
+    /// beyond [`MAX_LOG_LINES`]. Both ends are O(1): the history is a
+    /// [`VecDeque`] ring buffer because a running solver pushes one line per
+    /// iteration ([`crate::jobs::JobEvent::Residuals`]).
     pub fn push_log(
         &mut self,
         level: LogLevel,
@@ -564,9 +568,9 @@ impl AppState {
         text: impl Into<String>,
     ) {
         while self.log.len() >= MAX_LOG_LINES {
-            self.log.remove(0);
+            self.log.pop_front();
         }
-        self.log.push(LogLine {
+        self.log.push_back(LogLine {
             level,
             source: source.into(),
             text: text.into(),
@@ -783,10 +787,10 @@ mod tests {
         }
         assert_eq!(state.log.len(), MAX_LOG_LINES);
         assert_eq!(
-            state.log.last().expect("non-empty").text,
+            state.log.back().expect("non-empty").text,
             format!("line {}", MAX_LOG_LINES + 19)
         );
-        assert_eq!(state.log.first().expect("non-empty").text, "line 20");
+        assert_eq!(state.log.front().expect("non-empty").text, "line 20");
     }
 
     #[test]

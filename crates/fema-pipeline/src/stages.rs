@@ -12,8 +12,10 @@
 //!    `case.toml`. An existing results directory is *reused*: its files are
 //!    overwritten, nothing is wiped.
 //! 3. Wrap the run context's progress sink in a [`FileLogSink`] appending
-//!    every subsequent event (stage timings, tool output, residuals) to
-//!    `logs/fema.log`.
+//!    every subsequent event (validation warnings, stage timings, tool
+//!    output, residuals) to `logs/fema.log`. Validation warnings are
+//!    deliberately re-emitted *after* the sink is installed so they reach
+//!    the log file too.
 //! 4. **Mesh** (FEM analyses only): [`mesh_stage::prepare`] — generate the
 //!    Tet10 mesh, store it with its quality report, re-validate against the
 //!    mesh's entity tags, resolve groups and materials.
@@ -128,15 +130,6 @@ pub fn run_loaded(
     if report.has_errors() {
         return Err(PipelineError::Validation(report));
     }
-    for diagnostic in &report.diagnostics {
-        if matches!(diagnostic.severity, Severity::Warning) {
-            ctx.log(
-                LogLevel::Warn,
-                "fema",
-                format!("warning: {}: {}", diagnostic.path, diagnostic.message),
-            );
-        }
-    }
 
     // --- 2. Results directory (reused, never wiped) -----------------------
     ctx.check()?;
@@ -171,6 +164,19 @@ pub fn run_loaded(
         progress: Arc::new(sink),
         ..ctx.clone()
     };
+
+    // Validation warnings — logged *after* the file sink is installed so
+    // they also land in `<results>/logs/fema.log` (the most user-relevant
+    // diagnostics of a run must not be the one thing the log file misses).
+    for diagnostic in &report.diagnostics {
+        if matches!(diagnostic.severity, Severity::Warning) {
+            ctx.log(
+                LogLevel::Warn,
+                "fema",
+                format!("warning: {}: {}", diagnostic.path, diagnostic.message),
+            );
+        }
+    }
 
     // --- 4.–5. FEM: mesh stage + analysis dispatch ------------------------
     let kind = case.case.case.analysis;

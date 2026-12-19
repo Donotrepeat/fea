@@ -331,9 +331,12 @@ fn two_step_result_set_writes_two_vtu_and_one_pvd() {
     assert!(dir.path("vtk/modal.pvd").is_file());
 
     // Steps without a physical time fall back to their index as timestep.
+    // The `file` attribute is relative to the `.pvd`'s own directory
+    // (`vtk/`), so it must be the bare file name — ParaView would otherwise
+    // look for `vtk/vtk/mode_001.vtu`.
     let pvd = std::fs::read_to_string(dir.path("vtk/modal.pvd")).expect("read pvd");
-    assert!(pvd.contains(r#"<DataSet timestep="0" part="0" file="vtk/mode_001.vtu"/>"#));
-    assert!(pvd.contains(r#"<DataSet timestep="1" part="1" file="vtk/mode_002.vtu"/>"#));
+    assert!(pvd.contains(r#"<DataSet timestep="0" part="0" file="mode_001.vtu"/>"#));
+    assert!(pvd.contains(r#"<DataSet timestep="1" part="1" file="mode_002.vtu"/>"#));
 }
 
 #[test]
@@ -492,6 +495,64 @@ fn unstructured_result_set_writes_internal_and_patch_files() {
     assert!(patch_text.contains(r#"NumberOfPoints="3" NumberOfCells="1""#));
     let patch_u = data_array_content(&patch_text, fema_post::VELOCITY);
     assert_eq!(whitespace_normalized(&patch_u), "0.1 0 0 0.2 0 0 0.3 0 0");
+}
+
+#[test]
+fn step_and_patch_stems_share_one_namespace() {
+    // A step id `patch_inlet` and a patch named `inlet` would both map to
+    // `vtk/patch_inlet.vtu`; the second write must not silently truncate
+    // the first.
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = ResultsDir::create(&tmp.path().join("cfd.results")).expect("create");
+
+    let internal = UnstructuredMesh {
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        connectivity: vec![0, 1, 2, 2, 1, 3],
+        offsets: vec![0, 3, 6],
+        cell_types: vec![5, 5],
+    };
+    let patch = SurfacePatch {
+        name: "inlet".to_owned(),
+        mesh: UnstructuredMesh {
+            points: vec![internal.points[0], internal.points[1], internal.points[2]],
+            connectivity: vec![0, 1, 2],
+            offsets: vec![0, 3],
+            cell_types: vec![5],
+        },
+        point_fields: vec![],
+        cell_fields: vec![],
+    };
+    let step = ResultStep {
+        id: "patch_inlet".to_owned(),
+        label: "final".to_owned(),
+        time: Some(10.0),
+        frequency_hz: None,
+        fields: vec![Field::scalar(
+            fema_post::PRESSURE,
+            Location::Cell,
+            vec![0.0, -12.5],
+        )],
+    };
+    let rs = ResultSet {
+        analysis: AnalysisKind::CfdIncompressibleSteady,
+        mesh: ResultMesh::Unstructured {
+            internal: Arc::new(internal),
+            patches: vec![patch],
+        },
+        steps: vec![step],
+        summary: static_summary(5, 2),
+    };
+
+    let paths = write_result_set_vtk(&dir, &rs, VtuEncoding::Ascii).expect("write vtk");
+    assert_eq!(paths, vec!["vtk/patch_inlet.vtu", "vtk/patch_inlet_2.vtu"]);
+    assert!(dir.path("vtk/patch_inlet.vtu").is_file());
+    assert!(dir.path("vtk/patch_inlet_2.vtu").is_file());
 }
 
 #[test]

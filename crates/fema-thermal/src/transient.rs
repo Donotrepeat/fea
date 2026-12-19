@@ -32,10 +32,12 @@
 //! * **Linear fast path** (no `[[bc]] radiation` with `ε > 0`): the
 //!   time-step matrix `A = C/Δt + θ·K` does not change between steps, so it
 //!   is assembled **and factorized once** for the whole run (the big win,
-//!   task M3-07); every step is one residual evaluation plus one
-//!   back-substitution. `A` is symmetric positive definite because the
-//!   capacity part `C/Δt` is — an insulated model needs no Dirichlet anchor
-//!   in a transient (it simply heats up or cools down).
+//!   task M3-07); the constant conduction + convection matrix is assembled
+//!   in the same one-time pass, so every step is one sparse matvec plus one
+//!   back-substitution — no per-step element re-integration. `A` is
+//!   symmetric positive definite because the capacity part `C/Δt` is — an
+//!   insulated model needs no Dirichlet anchor in a transient (it simply
+//!   heats up or cools down).
 //! * **Radiation path** (`ε > 0`): the outflow `ε σ (T⁴ − T_amb⁴)` is
 //!   nonlinear, so each step runs an **inner Newton iteration**: round `k`
 //!   re-linearizes the radiation tangent at the current state `T^{(k)}`
@@ -115,7 +117,7 @@ use fema_core::case::{Case, TimeScheme, TimeSpec};
 use fema_core::fem_input::FemInput;
 use fema_core::mesh::Mesh;
 use fema_core::progress::{CancelToken, LogLevel, ProgressEvent, RunContext, Stage};
-use fema_fem::assembly::{ElementBuffer, assemble, element_residual};
+use fema_fem::assembly::{ElementBuffer, assemble, element_residual, spmv};
 use fema_fem::dofmap::DofMap;
 use fema_fem::error::FemError;
 use fema_fem::geometry::gather;
@@ -630,6 +632,47 @@ impl Prepared<'_> {
             .map_err(ThermalError::from)?;
         Ok(system.matrix)
     }
+
+    /// The equation-space conduction + convection matrix `K + K_c` (no
+    /// capacity, no θ scaling). Constant on the linear fast path, so it is
+    /// assembled once and every per-step residual is one sparse matvec with
+    /// it instead of a full element re-integration.
+    ///
+    /// # Errors
+    /// [`ThermalError::Fem`] from the element routines and
+    /// [`ThermalError::Cancelled`] when the token fires.
+    fn conduction_matrix(&self, cancel: &CancelToken) -> Result<SpMat, ThermalError> {
+        let n_elems = self.n_tets + self.conv.len();
+        let closure = |e: usize, buf: &mut ElementBuffer| -> Result<(), FemError> {
+            if e < self.n_tets {
+                return push_tet_conductivity(e, buf, self.mesh, self.tet_material, self.k_tensors);
+            }
+            let (dofs, k_face, _) = &self.conv[e - self.n_tets];
+            buf.dofs.extend_from_slice(dofs);
+            push_row_major(buf, k_face);
+            Ok(())
+        };
+        let system = assemble(self.pattern, self.dofmap, n_elems, &closure, cancel)
+            .map_err(ThermalError::from)?;
+        Ok(system.matrix)
+    }
+}
+
+/// The linear fast path's per-step solver data.
+///
+/// The reduced residual of the θ-step is `−(K_eq·T_free + lift − g_eq)`
+/// with the lift of the (constant) prescribed temperatures and the
+/// (constant) load vector `g_eq`. Folding both constants into
+/// `b = K_eq·T₀_free − r₀` (with `r₀` the reduced residual at the step-1
+/// start state) makes every step one sparse matvec plus one
+/// back-substitution — no per-step element re-integration.
+struct LinearStep {
+    /// Factorization of the time-step matrix `A = C/Δt + θ·(K + K_c)`.
+    factor: SparseFactor,
+    /// Equation-space conduction + convection matrix `K + K_c`.
+    k_eq: SpMat,
+    /// Constant part of the reduced right-hand side: `g_eq − lift`.
+    b: Vec<f64>,
 }
 
 /// Applies an equation-space update to the nodal state: `t += expand(ΔT_eq)`
@@ -785,19 +828,25 @@ pub fn solve_transient(
     };
 
     // ---- Linear fast path: assemble C/Δt + θ·K ONCE and factorize ONCE
-    // for the whole run (task M3-07's big win).
-    let cached: Option<SparseFactor> = if !has_radiation && n_eq > 0 {
+    // for the whole run (task M3-07's big win). The constant conduction +
+    // convection matrix is assembled in the same one-time pass: every
+    // per-step residual below is a sparse matvec with it.
+    let cached: Option<(SparseFactor, SpMat)> = if !has_radiation && n_eq > 0 {
         let start = Instant::now();
-        let factor = ctx.stage(Stage::Assemble, || -> Result<SparseFactor, ThermalError> {
-            let matrix = linear_prepared.step_matrix(&t_cur, &ctx.cancel)?;
-            stats_tick(&mut stats, "assemble", start.elapsed());
-            let factor_start = Instant::now();
-            let factor =
-                SparseFactor::factorize(&matrix, FactorKind::Spd).map_err(step_factor_error)?;
-            stats_tick(&mut stats, "factor", factor_start.elapsed());
-            Ok(factor)
-        })?;
-        Some(factor)
+        let (factor, k_eq) = ctx.stage(
+            Stage::Assemble,
+            || -> Result<(SparseFactor, SpMat), ThermalError> {
+                let matrix = linear_prepared.step_matrix(&t_cur, &ctx.cancel)?;
+                let k_eq = linear_prepared.conduction_matrix(&ctx.cancel)?;
+                stats_tick(&mut stats, "assemble", start.elapsed());
+                let factor_start = Instant::now();
+                let factor =
+                    SparseFactor::factorize(&matrix, FactorKind::Spd).map_err(step_factor_error)?;
+                stats_tick(&mut stats, "factor", factor_start.elapsed());
+                Ok((factor, k_eq))
+            },
+        )?;
+        Some((factor, k_eq))
     } else {
         None
     };
@@ -830,6 +879,23 @@ pub fn solve_transient(
         t_cur[dof] = value;
     }
 
+    // Finish the linear fast path: evaluate the reduced residual once at
+    // the step-1 start state and fold the constant lift/load parts into
+    // `b = K_eq·T₀_free − r₀` (one element pass that also validates every
+    // element — a negative Jacobian surfaces here, not per step).
+    let linear: Option<LinearStep> = match cached {
+        Some((factor, k_eq)) => {
+            let r0 = linear_prepared.residual(&t_cur, &ctx.cancel)?;
+            let r0 = dofmap.reduce_vector(&r0);
+            let t0_free = dofmap.reduce_vector(&t_cur);
+            let mut k_t0 = vec![0.0_f64; n_eq];
+            spmv(&k_eq, &t0_free, &mut k_t0);
+            let b: Vec<f64> = k_t0.iter().zip(&r0).map(|(&kt, &r)| kt - r).collect();
+            Some(LinearStep { factor, k_eq, b })
+        }
+        None => None,
+    };
+
     // ---- The time loop (Stage::Solve): one θ-step per iteration, progress
     // message every step, cancellation check every step and round.
     let mut total_rounds = 0_u64;
@@ -843,16 +909,17 @@ pub fn solve_transient(
             if n_eq == 0 {
                 // Fully prescribed model: every node is pinned, nothing
                 // moves; the snapshots/probes still record the state.
-            } else if let Some(factor) = &cached {
-                // Linear fast path: one residual, one back-substitution —
-                // the exact θ-step (no iteration needed).
-                let f_res = linear_prepared.residual(&t_cur, &ctx.cancel)?;
-                let mut rhs = dofmap.reduce_vector(&f_res);
-                for value in &mut rhs {
-                    *value = -*value;
-                }
+            } else if let Some(lin) = &linear {
+                // Linear fast path: one sparse matvec with the constant
+                // K + K_c plus the constant b, then one back-substitution —
+                // the exact θ-step (no iteration, no element
+                // re-integration).
                 let solve_start = Instant::now();
-                factor.solve_in_place(&mut rhs);
+                let t_free = dofmap.reduce_vector(&t_cur);
+                let mut kt = vec![0.0_f64; n_eq];
+                spmv(&lin.k_eq, &t_free, &mut kt);
+                let mut rhs: Vec<f64> = lin.b.iter().zip(&kt).map(|(&b, &kt)| b - kt).collect();
+                lin.factor.solve_in_place(&mut rhs);
                 stats_tick(&mut stats, "solve", solve_start.elapsed());
                 apply_update(dofmap, &rhs, &mut t_cur);
             } else {

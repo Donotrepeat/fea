@@ -34,10 +34,12 @@
 //! legacy ASCII `.vtk` files. With the explicit `-case` argument and
 //! `-legacy`, `foamToVTK` writes its legacy ASCII VTK output under the
 //! default OpenFOAM output directory relative to the case, i.e.
-//! `<dir>/VTK/` (the volume `<case>.vtk` / `internal.vtk` plus one
-//! `<patch>.vtk` per boundary patch; pinned by the `test-openfoam` gated
-//! test below). The pipeline's CFD stage copies every `.vtk` file found under
-//! the case directory (normally `<results>/openfoam/VTK/`) into
+//! `<dir>/VTK/`: the volume as `VTK/<case>_<time>.vtk` plus one
+//! `VTK/<patch>/<patch>_<time>.vtk` per boundary patch (foamToVTK's
+//! unchanged legacy naming). `import_results` resolves patch files by their
+//! parent directory name (with flat `<patch>.vtk` layouts still accepted
+//! as a fallback). The pipeline's CFD stage copies every `.vtk` file found
+//! under the case directory (normally `<results>/openfoam/VTK/`) into
 //! `<results>/vtk/cfd/` after importing the results.
 //!
 //! # Mesh-only stop (task M5-18)
@@ -82,7 +84,7 @@ use std::path::{Path, PathBuf};
 
 use fema_core::LoadedCase;
 use fema_core::process::{ProcessError, ProcessOutput};
-use fema_core::progress::{ProgressEvent, RunContext, Stage};
+use fema_core::progress::{LogLevel, ProgressEvent, RunContext, Stage};
 use fema_post::CheckMeshSummary;
 use tracing::{info, warn};
 
@@ -274,6 +276,26 @@ fn run_mesh_steps(
         failed_checks = check_mesh.failed_checks,
         "checkMesh summary parsed"
     );
+    if !check_mesh.ok {
+        // The run continues (the pipeline surfaces the summary, and the
+        // solver may still work on a flawed mesh), but never silently:
+        // burning hours of solver time on a mesh that checkMesh already
+        // flagged deserves a loud warning.
+        warn!(
+            failed_checks = check_mesh.failed_checks,
+            messages = ?check_mesh.messages,
+            "checkMesh reported a failed mesh; the run continues, but the \
+             solver may fail or produce unreliable results on this mesh"
+        );
+        ctx.progress.event(ProgressEvent::Log {
+            level: LogLevel::Warn,
+            source: "checkMesh".to_owned(),
+            line: format!(
+                "checkMesh failed {} check(s); continuing anyway",
+                check_mesh.failed_checks
+            ),
+        });
+    }
     Ok(check_mesh)
 }
 
@@ -389,13 +411,8 @@ pub fn run_case_with(
 fn foam_to_vtk_command(dir: &Path) -> String {
     format!(
         "foamToVTK -case {} -ascii -latestTime -legacy",
-        shell_quote_path(dir)
+        fema_core::shell_quote(dir)
     )
-}
-
-/// Single-quotes a filesystem path for a POSIX shell command string.
-fn shell_quote_path(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
 /// Runs one non-solver command, captures its output, writes
@@ -1142,6 +1159,42 @@ group = "part"
         assert!(dir.path().join("logs/openfoam/simpleFoam.log").is_file());
         assert!(dir.path().join("logs/openfoam/foamToVTK.log").is_file());
         assert!(dir.path().join("VTK").is_dir(), "foamToVTK wrote VTK files");
+        // Real foamToVTK -legacy layout: the volume directly under `VTK/`
+        // as `<case>_<time>.vtk`, each patch as `VTK/<patch>/<patch>_<time>.vtk`.
+        let vtk_dir = dir.path().join("VTK");
+        assert!(
+            std::fs::read_dir(&vtk_dir)
+                .expect("read VTK dir")
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry.path().is_file()
+                    && entry.path().extension().is_some_and(|e| e == "vtk")),
+            "the volume .vtk sits directly under VTK/"
+        );
+        let part_dir = vtk_dir.join("part");
+        assert!(part_dir.is_dir(), "patch files live under VTK/<patch>/");
+        assert!(
+            std::fs::read_dir(&part_dir)
+                .expect("read patch dir")
+                .filter_map(|entry| entry.ok())
+                .any(|entry| {
+                    let path = entry.path();
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    path.extension().is_some_and(|e| e == "vtk") && stem.starts_with("part_")
+                }),
+            "patch file stems are `<patch>_<time>`, not the bare patch name"
+        );
+        // And the import resolves the patches from that layout.
+        let rs = crate::import_results(&plan, dir.path(), &info).expect("import real output");
+        let fema_post::results::ResultMesh::Unstructured { patches, .. } = &rs.mesh else {
+            panic!("CFD results carry an unstructured mesh");
+        };
+        assert!(
+            patches.iter().any(|patch| patch.name == "part"),
+            "the part patch must be imported from VTK/<patch>/<patch>_<time>.vtk"
+        );
     }
 
     /// Acceptance (test-openfoam, M5-17): a small subsonic compressible case

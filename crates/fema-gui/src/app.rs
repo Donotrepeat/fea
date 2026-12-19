@@ -26,6 +26,11 @@ use crate::viewcube::CameraAnim;
 /// (paused window, debugger stop) must not jump the animation.
 const MAX_ANIM_DT: f32 = 0.1;
 
+/// Zoom sensitivity per point of wheel scroll: the distance scales by
+/// `exp(-scroll_y * this)` (scroll up moves the camera in). A typical wheel
+/// notch scrolls ~50 points, i.e. roughly ×0.78 per notch.
+const ZOOM_PER_SCROLL_POINT: f32 = 0.005;
+
 /// Per-frame scene bookkeeping (task M4-04): the selected faces already
 /// incorporated into the built scene, the `scene_version` it was built for
 /// and the built scene itself. A **selection** change bumps `scene_version`
@@ -80,6 +85,12 @@ struct SceneState {
     /// Hash key of the colored line overlay last pushed to the viewport
     /// (M4-20/M4-22 glyphs/streamlines/original wireframe).
     overlay_key: Option<u64>,
+    /// Whether the camera has been fitted to the current scene content: the
+    /// first build that installs content from nothing frames the model
+    /// ([`Camera::fit_with_aspect`]); later rebuilds (selection, contour,
+    /// animation) keep the user's camera. Reset when the scene empties
+    /// (e.g. another case is opened) so the next install reframes.
+    fitted: bool,
 }
 
 /// Contour color inputs baked into the built scene (M4-18).
@@ -393,8 +404,13 @@ impl FemaApp {
         }
     }
 
-    /// "Use in report": captures the viewport, writes it into the loaded
-    /// results directory's `report/images/` and regenerates the report.
+    /// "Use in report": captures the viewport on the UI thread (the capture
+    /// renders through the shared offscreen renderer), then starts a
+    /// background [`JobKind::Report`](crate::jobs::JobKind::Report) job that
+    /// writes the PNG into the loaded results directory's `report/images/`
+    /// and regenerates the report — the Typst rendering never freezes the UI
+    /// (it streams progress into the log panel and completes with a log line
+    /// naming the regenerated report).
     fn export_image_to_report(&mut self) {
         let Some(results_dir) = self
             .state
@@ -416,16 +432,9 @@ impl FemaApp {
                 return;
             }
         };
-        match crate::export::use_in_report(&results_dir, &png, &self.state) {
-            Ok(report) => {
-                info!(report = %report.display(), "viewport image used in report");
-                self.state.push_log(
-                    LogLevel::Info,
-                    "export",
-                    format!("used viewport image in report {}", report.display()),
-                );
-            }
-            Err(err) => self.log_export_error(err),
+        if let Err(err) = crate::jobs::start_report_image(png, &results_dir, &mut self.state) {
+            // Refusals (empty image, busy job slot) are user-facing strings.
+            self.state.push_log(LogLevel::Warn, "export", err);
         }
     }
 
@@ -637,7 +646,14 @@ fn show_viewport(
     // Build / rebuild the scene when needed and offer it to the viewport
     // (task M4-04; `Viewport::upload` skips already-uploaded versions).
     let time = ctx.input(|input| input.time);
-    update_scene_at(state, viewport, scene, time);
+    // Viewport aspect (width / height) for camera fitting; degenerate sizes
+    // fall back to square.
+    let aspect = if size[0] > 0 && size[1] > 0 {
+        size[0] as f32 / size[1] as f32
+    } else {
+        1.0
+    };
+    update_scene_at(state, viewport, scene, time, aspect);
 
     let texture = if size[0] > 0 && size[1] > 0 {
         viewport.render(&ctx, &state.view.camera, &state.view, size)
@@ -653,11 +669,16 @@ fn show_viewport(
                 size[0] as f32 / pixels_per_point,
                 size[1] as f32 / pixels_per_point,
             );
-            // Click-sensing image (M4-05): the response carries the
-            // viewport's hover/click state; the view-cube widgets drawn
-            // afterwards sit on top and win the hit-test over it.
-            let response =
-                ui.add(egui::Image::from_texture((id, display_size)).sense(egui::Sense::click()));
+            // Click-and-drag-sensing image (M4-05 + camera navigation): the
+            // response carries the viewport's hover/click state for face
+            // picking and the drag state for orbit/pan; the view-cube
+            // widgets drawn afterwards sit on top and win the hit-test over
+            // it. A press that turns into a drag navigates the camera and no
+            // longer registers as a click (egui cancels clicks that drag),
+            // so selection and navigation stay disjoint.
+            let response = ui.add(
+                egui::Image::from_texture((id, display_size)).sense(egui::Sense::click_and_drag()),
+            );
 
             // View-cube overlay (M4-06) on top of the rendered image; a
             // clicked face returns the animation the app should store.
@@ -731,13 +752,19 @@ fn show_viewport(
 /// sources are unchanged (identity via `Arc::ptr_eq`), so a selection
 /// transition pays only for the color expansion, not the O(mesh) skin
 /// extraction.
+///
+/// Camera framing: the first build that installs content into an empty scene
+/// fits the camera to the built scene's bounds
+/// ([`Camera::fit_with_aspect`](crate::camera::Camera::fit_with_aspect) with
+/// the caller's viewport aspect); later rebuilds keep the user's camera, and
+/// an emptied scene (e.g. another case opened) re-arms the fit.
 #[cfg(test)]
 fn update_scene(
     state: &mut AppState,
     viewport: &mut crate::render::Viewport,
     scene: &mut SceneState,
 ) {
-    update_scene_at(state, viewport, scene, 0.0);
+    update_scene_at(state, viewport, scene, 0.0, 1.0);
 }
 
 /// Hash key of the colored line overlay inputs (M4-20/M4-22).
@@ -798,6 +825,7 @@ fn update_scene_at(
     viewport: &mut crate::render::Viewport,
     scene: &mut SceneState,
     time: f64,
+    aspect: f32,
 ) {
     let mut structural = false;
     if state.selection.faces != scene.selection {
@@ -912,6 +940,12 @@ fn update_scene_at(
     }
     let needs_rebuild = structural || !built_current || contour_rebuild || animation_changed;
     if needs_rebuild {
+        // Camera-fit bookkeeping: whether the previously built scene had no
+        // content (none built yet, or the empty scene).
+        let previously_empty = scene
+            .built
+            .as_ref()
+            .is_none_or(|(_, data)| data.positions.is_empty());
         // Cache check (W8-11): keep the base when the sources did not change.
         let base_matches = scene.base.as_ref().is_some_and(|cached| {
             if result_skin.is_some() {
@@ -1003,9 +1037,21 @@ fn update_scene_at(
         // a disabled / absent plane); the picker below is built from the
         // clipped scene, so culled faces cannot be picked.
         let bounds = data.bounds;
+        let now_empty = data.positions.is_empty();
         crate::section::apply_section(&mut data, &state.view.section, &bounds);
         // BVH rebuilt on scene_version bump only (task M4-05).
         scene.picker = Some(crate::picking::FacePicker::new(&data));
+        // Frame the model once when content appears from nothing (mesh,
+        // geometry or results skin installed by a finished job): the camera
+        // must adapt to the model size instead of sitting at the hard-coded
+        // default distance. Later rebuilds (selection/contour/animation)
+        // keep the user's camera; an emptied scene re-arms the fit.
+        if now_empty {
+            scene.fitted = false;
+        } else if previously_empty && !scene.fitted {
+            state.view.camera.fit_with_aspect(&bounds, aspect);
+            scene.fitted = true;
+        }
         scene.built = Some((state.scene_version, data));
         scene.contour = Some(now_key);
     } else if contour_changed {
@@ -1084,9 +1130,19 @@ fn hover_target(state: &AppState, data: Option<&SceneData>) -> Option<EntityTag>
     }
 }
 
-/// Viewport pointer interaction (task M4-05): hover → `hovered_face`
-/// (without touching `scene_version`) and click / shift-click →
-/// `selection.faces` via [`crate::picking::apply_click`].
+/// Viewport pointer interaction (task M4-05 + camera navigation): hover →
+/// `hovered_face` (without touching `scene_version`) and click /
+/// shift-click → `selection.faces` via [`crate::picking::apply_click`];
+/// primary-button drag → [`Camera::orbit`] (turntable), middle/secondary
+/// drag → [`Camera::pan`], wheel scroll → [`Camera::zoom`], double-click →
+/// explicit "frame model" fit.
+///
+/// Navigation conventions (the "grab the model" feel that matches the view
+/// cube's animation): dragging right spins the model right (the camera
+/// orbits left), dragging down tips the model's top towards the viewer (the
+/// camera rises), and scrolling up zooms in. A press that turns into a drag
+/// is no longer a click (egui cancels dragged clicks), so selection and
+/// navigation stay disjoint.
 ///
 /// `response` is the viewport image's widget response (the view-cube
 /// overlay widgets are created after it, so they win the hover/click
@@ -1103,13 +1159,67 @@ fn viewport_interaction(
     size: [u32; 2],
     pixels_per_point: f32,
 ) {
-    if !response.hovered() {
+    // A drag that started on the image keeps the camera navigating even
+    // while the pointer passes over an overlay (egui keeps the drag owned by
+    // the image, but `hovered()` follows the pointer).
+    let dragging = response.dragged_by(egui::PointerButton::Primary)
+        || response.dragged_by(egui::PointerButton::Middle)
+        || response.dragged_by(egui::PointerButton::Secondary);
+    if !response.hovered() && !dragging {
         // Pointer left the viewport (or is over the view cube): clear.
         if state.selection.hovered_face.is_some() {
             state.selection.hovered_face = None;
         }
         return;
     }
+
+    // Camera navigation (M4-02 wiring): deltas are converted from points to
+    // the renderer's physical-pixel space, and the camera change re-renders
+    // the viewport through the existing RenderSignature path.
+    let viewport_px = Vec2::new(size[0] as f32, size[1] as f32);
+    let orbit_drag = if response.dragged_by(egui::PointerButton::Primary) {
+        to_physical_px(response.drag_delta(), pixels_per_point)
+    } else {
+        Vec2::ZERO
+    };
+    let pan_drag = if response.dragged_by(egui::PointerButton::Middle)
+        || response.dragged_by(egui::PointerButton::Secondary)
+    {
+        to_physical_px(response.drag_delta(), pixels_per_point)
+    } else {
+        Vec2::ZERO
+    };
+    // Wheel zoom only while actually hovering the viewport; overlays (view
+    // cube, legend) own their pointer when hovered.
+    let scroll_y = if response.hovered() {
+        ctx.input(|input| input.smooth_scroll_delta.y)
+    } else {
+        0.0
+    };
+    apply_camera_input(
+        &mut state.view.camera,
+        orbit_drag,
+        pan_drag,
+        scroll_y,
+        viewport_px,
+    );
+
+    // Explicit "frame model" affordance: double-click refits the camera to
+    // the built scene (a drag never double-clicks, so this cannot fight the
+    // orbit; a double-click on empty space just refits).
+    if response.double_clicked()
+        && let Some((_, data)) = scene.built.as_ref()
+        && !data.positions.is_empty()
+    {
+        let aspect = if size[1] > 0 {
+            size[0] as f32 / size[1] as f32
+        } else {
+            1.0
+        };
+        state.view.camera.fit_with_aspect(&data.bounds, aspect);
+    }
+
+    // Face picking (M4-05) needs a hover position and a built picker.
     let Some(pointer) = response.hover_pos() else {
         return;
     };
@@ -1119,7 +1229,6 @@ fn viewport_interaction(
     // Screen point in physical pixels (the renderer's coordinate space).
     let offset = pointer - rect.min;
     let screen = Vec2::new(offset.x * pixels_per_point, offset.y * pixels_per_point);
-    let viewport_px = Vec2::new(size[0] as f32, size[1] as f32);
     // M4-08: pick against the active section plane (the built scene and
     // picker are both clipped to an enabled plane; disabled/absent = no clip).
     let clip = state
@@ -1139,6 +1248,38 @@ fn viewport_interaction(
         let shift = ctx.input(|input| input.modifiers.shift);
         crate::picking::apply_click(&mut state.selection, face, shift);
         // Ctrl-drag box-select is out of scope in v1 (task note).
+    }
+}
+
+/// Converts an egui points-space drag delta into the camera's physical-pixel
+/// space (`Camera::pan` scales by the viewport size in physical pixels).
+fn to_physical_px(delta: egui::Vec2, pixels_per_point: f32) -> Vec2 {
+    Vec2::new(delta.x * pixels_per_point, delta.y * pixels_per_point)
+}
+
+/// Applies one frame of viewport navigation input to `camera`: a
+/// primary-button drag orbits the turntable (the model follows the cursor:
+/// drag right spins it right, drag down tips its top towards the viewer),
+/// a middle/secondary-button drag pans, and wheel scroll zooms
+/// exponentially (scroll up moves the camera in). Pure input→camera
+/// mapping, unit-tested headlessly.
+fn apply_camera_input(
+    camera: &mut crate::camera::Camera,
+    orbit_drag: Vec2,
+    pan_drag: Vec2,
+    scroll_y: f32,
+    viewport_px: Vec2,
+) {
+    if orbit_drag != Vec2::ZERO {
+        // Negated x: dragging right must orbit the camera left so the model
+        // appears to follow the cursor (see the function docs).
+        camera.orbit(-orbit_drag.x, orbit_drag.y);
+    }
+    if pan_drag != Vec2::ZERO {
+        camera.pan(pan_drag.x, pan_drag.y, viewport_px);
+    }
+    if scroll_y != 0.0 && scroll_y.is_finite() {
+        camera.zoom(-scroll_y * ZOOM_PER_SCROLL_POINT);
     }
 }
 
@@ -1378,7 +1519,7 @@ mod tests {
                 .any(|p| p.ends_with("broken.toml")),
             "failed opens do not enter the recent list"
         );
-        let last = app.state.log.last().expect("the error must be logged");
+        let last = app.state.log.back().expect("the error must be logged");
         assert_eq!(last.level, LogLevel::Error);
         assert_eq!(last.source, "case");
         assert!(
@@ -2029,29 +2170,165 @@ mod tests {
 
         let mut viewport = crate::render::Viewport::new();
         let mut scene = SceneState::default();
-        update_scene_at(&mut state, &mut viewport, &mut scene, 0.0);
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.0, 1.0);
         let version_start = state.scene_version;
         let uploads_start = viewport.uploads();
         assert!(crate::panels::results::deformation_animation_active(&state));
 
         // Quarter period later the sine phase changes: one bump + upload.
-        update_scene_at(&mut state, &mut viewport, &mut scene, 0.25);
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.25, 1.0);
         assert_eq!(state.scene_version, version_start + 1);
         assert_eq!(viewport.uploads(), uploads_start + 1);
 
         // Toggle animate off: one rebuild to the static shape, then stable.
         state.view.animate = false;
-        update_scene_at(&mut state, &mut viewport, &mut scene, 0.5);
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.5, 1.0);
         assert!(!crate::panels::results::deformation_animation_active(
             &state
         ));
         let version_static = state.scene_version;
         let uploads_static = viewport.uploads();
-        update_scene_at(&mut state, &mut viewport, &mut scene, 0.75);
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.75, 1.0);
         assert_eq!(
             state.scene_version, version_static,
             "no animation repaint/bump after toggling off"
         );
         assert_eq!(viewport.uploads(), uploads_static);
+    }
+
+    /// M4-02 wiring: one frame of viewport navigation input maps to the
+    /// documented "grab the model" conventions — drag right spins the model
+    /// right (camera azimuth decreases), drag down tips its top towards the
+    /// viewer (elevation increases), middle-drag pans the target, and scroll
+    /// up zooms in.
+    #[test]
+    fn camera_input_orbits_pans_and_zooms_with_grab_conventions() {
+        use approx::assert_relative_eq;
+
+        let viewport_px = Vec2::new(800.0, 600.0);
+        let mut camera = crate::camera::Camera::default();
+        let start = camera;
+
+        // Primary drag right+down: azimuth decreases, elevation increases.
+        apply_camera_input(
+            &mut camera,
+            Vec2::new(20.0, 10.0),
+            Vec2::ZERO,
+            0.0,
+            viewport_px,
+        );
+        assert!(
+            camera.azimuth < start.azimuth,
+            "dragging right must orbit the camera left so the model follows \
+             the cursor: {} -> {}",
+            start.azimuth,
+            camera.azimuth
+        );
+        assert!(
+            camera.elevation > start.elevation,
+            "dragging down must raise the camera: {} -> {}",
+            start.elevation,
+            camera.elevation
+        );
+
+        // Middle/secondary drag pans the target and keeps the orientation.
+        let before_pan = camera;
+        apply_camera_input(
+            &mut camera,
+            Vec2::ZERO,
+            Vec2::new(30.0, -12.0),
+            0.0,
+            viewport_px,
+        );
+        assert!(camera.target != before_pan.target, "pan moved the target");
+        assert_eq!(camera.azimuth, before_pan.azimuth);
+        assert_eq!(camera.elevation, before_pan.elevation);
+
+        // Wheel scroll up (positive smooth-scroll y) zooms in (distance
+        // shrinks); scrolling back out restores the distance.
+        let before_zoom = camera;
+        apply_camera_input(&mut camera, Vec2::ZERO, Vec2::ZERO, 50.0, viewport_px);
+        assert!(
+            camera.distance < before_zoom.distance,
+            "scroll up must zoom in: {} -> {}",
+            before_zoom.distance,
+            camera.distance
+        );
+        apply_camera_input(&mut camera, Vec2::ZERO, Vec2::ZERO, -50.0, viewport_px);
+        assert_relative_eq!(camera.distance, before_zoom.distance, epsilon = 1.0e-5);
+
+        // No input leaves the camera untouched (including non-finite scroll).
+        let idle = camera;
+        apply_camera_input(&mut camera, Vec2::ZERO, Vec2::ZERO, 0.0, viewport_px);
+        apply_camera_input(&mut camera, Vec2::ZERO, Vec2::ZERO, f32::NAN, viewport_px);
+        assert_eq!(camera, idle);
+    }
+
+    /// The first build that installs scene content from nothing frames the
+    /// model (camera fitted to the bounds with the viewport aspect); later
+    /// rebuilds keep the user's camera, and an emptied scene re-arms the fit.
+    #[test]
+    fn first_scene_install_fits_the_camera_once() {
+        use fema_testkit::box_mesh::{self, BoxMeshSpec};
+
+        let mut state = AppState::for_tests();
+        let mut viewport = crate::render::Viewport::new();
+        let mut scene = SceneState::default();
+        let default_camera = state.view.camera;
+
+        // No sources: the empty scene never fits (default camera kept).
+        state.touch_scene();
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(
+            state.view.camera, default_camera,
+            "an empty scene must not move the camera"
+        );
+
+        // Install a mesh (as a finished job would): the next build frames it.
+        let mesh = Arc::new(box_mesh::box_mesh(&BoxMeshSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            divisions: [1, 1, 1],
+        }));
+        state.mesh = Some(mesh);
+        state.touch_scene();
+        update_scene(&mut state, &mut viewport, &mut scene);
+        let mut expected = crate::camera::Camera::default();
+        expected.fit_with_aspect(&scene.built.as_ref().expect("built").1.bounds, 1.0);
+        assert_eq!(
+            state.view.camera, expected,
+            "the first content install fits the camera to the model bounds"
+        );
+        assert_ne!(state.view.camera, default_camera);
+
+        // The user orbits away; a selection-change rebuild must NOT refit.
+        state.view.camera.orbit(25.0, -10.0);
+        let user_camera = state.view.camera;
+        state.selection.faces.insert(1);
+        update_scene(&mut state, &mut viewport, &mut scene);
+        assert_eq!(
+            state.view.camera, user_camera,
+            "rebuilds with existing content keep the user's camera"
+        );
+
+        // Another document (clear_derived) empties the scene and re-arms the
+        // fit for the next content install.
+        state.clear_derived();
+        update_scene(&mut state, &mut viewport, &mut scene);
+        state.mesh = Some(Arc::new(box_mesh::box_mesh(&BoxMeshSpec {
+            min: [2.0, 2.0, 2.0],
+            max: [5.0, 5.0, 5.0],
+            divisions: [1, 1, 1],
+        })));
+        state.touch_scene();
+        update_scene(&mut state, &mut viewport, &mut scene);
+        // The fit re-centers/targets the (still orbited) camera; the user's
+        // azimuth/elevation survive the refit.
+        let mut expected = user_camera;
+        expected.fit_with_aspect(&scene.built.as_ref().expect("rebuilt").1.bounds, 1.0);
+        assert_eq!(
+            state.view.camera, expected,
+            "the fit re-arms after the scene emptied"
+        );
     }
 }

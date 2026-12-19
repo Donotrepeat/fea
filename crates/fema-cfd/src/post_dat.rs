@@ -34,11 +34,13 @@
 //!   totals are ignored. `ForceResult::about` comes from the `# CofR`
 //!   header line (zero when the header has none).
 //! * v2312 split layout (`force.dat`, `moment.dat`): flat
-//!   `total_x total_y total_z pressure_x … viscous_x …` headers with
-//!   `(fx fy fz)` vector values. The moment file carries the same column
-//!   names, so [`parse_forces`] fills `ForceResult::total`/`pressure`/
-//!   `viscous` and leaves the moment at zero — combine both files yourself
-//!   if you need the moment (M5-16).
+//!   `total_x total_y total_z pressure_x … viscous_x …` headers, and rows
+//!   carrying one **scalar per column** — the writer emits the vector
+//!   components space-separated, which is why the columns carry the
+//!   `_x`/`_y`/`_z` suffixes. The moment file has the same column names, so
+//!   [`parse_forces`] fills `ForceResult::total`/`pressure`/`viscous` and
+//!   leaves the moment at zero — combine both files yourself if you need the
+//!   moment (M5-16).
 
 use std::sync::LazyLock;
 
@@ -583,7 +585,28 @@ fn parse_force_series(text: &str, file: &'static str) -> Result<ForceSeries, Cfd
     for (line_no, line) in parsed.rows {
         let tokens = tokenize(line, file, line_no)?;
         let time = row_time(&tokens, file, line_no)?;
-        let values = tokens[1..].to_vec();
+        let mut values = tokens[1..].to_vec();
+        // Real v2312 `force.dat`/`moment.dat` rows carry one flat scalar per
+        // `_x`/`_y`/`_z` header column (the writer emits the components
+        // space-separated — that is why the columns are named `total_x
+        // total_y total_z`). Regroup consecutive scalar triplets into the
+        // vector tokens the rest of the pipeline expects. Rows that already
+        // use parenthesized vectors, and legacy group layouts, are untouched.
+        let all_scalars = values.iter().all(|token| matches!(token, Token::Num(_)));
+        let has_vector_col = data_columns.iter().any(|col| matches!(col, Col::Vector(_)));
+        let no_groups = data_columns.iter().all(|col| !matches!(col, Col::Group(_)));
+        if all_scalars && has_vector_col && no_groups {
+            let flat_len: usize = data_columns
+                .iter()
+                .map(|col| match col {
+                    Col::Vector(_) => 3,
+                    _ => 1,
+                })
+                .sum();
+            if values.len() == flat_len {
+                values = regroup_flat_scalars(values, &data_columns, file, line_no)?;
+            }
+        }
         if values.len() != data_columns.len() {
             return Err(dat(
                 file,
@@ -645,6 +668,52 @@ fn cofr_from_header(text: &str) -> Vec3 {
         return [0.0; 3];
     }
     [numbers[0], numbers[1], numbers[2]]
+}
+
+/// Re-groups a row of flat scalar tokens into per-column tokens: every
+/// [`Col::Vector`] column consumes three consecutive scalars, every other
+/// column one. Called only after the caller verified that the row is all
+/// scalars, holds no group columns, and its length matches the expanded
+/// column widths.
+fn regroup_flat_scalars(
+    values: Vec<Token>,
+    columns: &[Col],
+    file: &'static str,
+    line_no: usize,
+) -> Result<Vec<Token>, CfdError> {
+    let mut tokens = values.into_iter();
+    let mut out = Vec::with_capacity(columns.len());
+    for col in columns {
+        match col {
+            Col::Vector(name) => {
+                let mut comps = [0.0; 3];
+                for comp in &mut comps {
+                    match tokens.next() {
+                        Some(Token::Num(value)) => *comp = value,
+                        _ => {
+                            return Err(dat(
+                                file,
+                                line_no,
+                                format!("column '{name}' expects 3 scalars (x y z)"),
+                            ));
+                        }
+                    }
+                }
+                out.push(Token::Vector(comps));
+            }
+            other => {
+                let Some(token) = tokens.next() else {
+                    return Err(dat(
+                        file,
+                        line_no,
+                        format!("column '{}' is missing its value", other.name()),
+                    ));
+                };
+                out.push(token);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The total of one patch-group column: pressure + viscous contribution
@@ -1114,8 +1183,9 @@ mod tests {
         assert_relative_eq!(force.about[2], 0.5, epsilon = 1e-12);
     }
 
-    /// v2312 `force.dat` (flat `total_x … pressure_x … viscous_x …`
-    /// headers with vector values) also parses; the moment stays zero.
+    /// v2312 `force.dat`: flat `total_x … pressure_x … viscous_x …` headers,
+    /// one scalar per column (the real writer layout); the moment stays
+    /// zero.
     #[test]
     fn parses_v2312_force_fixture() {
         let series = parse_forces(&fixture("force-v2312.dat")).expect("parses");
@@ -1128,6 +1198,23 @@ mod tests {
         assert_relative_eq!(force.viscous[2], 1.2e-06, epsilon = 1e-12);
         assert_relative_eq!(force.moment[0], 0.0, epsilon = 0.0);
         assert_relative_eq!(force.about[0], 0.5, epsilon = 1e-12);
+    }
+
+    /// The same v2312 column layout with parenthesized vector values (as
+    /// written by some writers/hand-edited files) parses identically — the
+    /// parser accepts both row forms.
+    #[test]
+    fn parses_v2312_force_fixture_with_parenthesized_vectors() {
+        let text = "\
+# CofR : (0.5 0.5 0.5)
+# Time       total_x        total_y        total_z        pressure_x     pressure_y     pressure_z     viscous_x      viscous_y      viscous_z
+0.001        (0.52042 -0.001 0.0026) (0.52 -0.001 0.0013) (0.00042 2e-06 6e-07)
+";
+        let series = parse_forces(text).expect("parses");
+        let force = &series[0].1;
+        assert_relative_eq!(force.total[0], 0.52042, epsilon = 1e-12);
+        assert_relative_eq!(force.pressure[0], 0.52, epsilon = 1e-12);
+        assert_relative_eq!(force.viscous[2], 6e-07, epsilon = 1e-12);
     }
 
     /// Per-patch groups ahead of the totals are ignored; the `total`

@@ -195,6 +195,30 @@ pub fn use_in_report(
     png: &[u8],
     state: &AppState,
 ) -> Result<PathBuf, anyhow::Error> {
+    // The synchronous path stays silent and uncancellable (it runs to
+    // completion inside one call); the background Report job passes its own
+    // sink and cancellation token through [`use_in_report_with_context`].
+    let ctx = RunContext {
+        progress: Arc::new(NullSink),
+        cancel: CancelToken::new(),
+        tools: state.tools.clone(),
+    };
+    use_in_report_with_context(results_dir, png, &ctx)
+}
+
+/// [`use_in_report`] with an explicit [`RunContext`]: the background
+/// `JobKind::Report` job ("Use in report", M4-25) runs this on its worker
+/// thread with the job system's progress sink and cancellation token, so the
+/// (potentially slow, Typst-rendering) report stage streams progress into
+/// the log panel and cancels cooperatively instead of freezing the UI.
+///
+/// # Errors
+/// Same as [`use_in_report`].
+pub fn use_in_report_with_context(
+    results_dir: &Path,
+    png: &[u8],
+    ctx: &RunContext,
+) -> Result<PathBuf, anyhow::Error> {
     if png.is_empty() {
         anyhow::bail!(
             "refusing to write an empty viewport image into report under {}",
@@ -216,7 +240,7 @@ pub fn use_in_report(
         anyhow::bail!(
             "refusing to write a viewport image for '{}': the stored case {} has an \
              empty [output] report list",
-            state.case.case.name,
+            stored.case.case.name,
             case_path.display()
         );
     }
@@ -242,17 +266,12 @@ pub fn use_in_report(
         std::fs::write(&path, png)
             .map_err(|err| anyhow::anyhow!("writing viewport image {}: {err}", path.display()))?;
 
-        let ctx = RunContext {
-            progress: Arc::new(NullSink),
-            cancel: CancelToken::new(),
-            tools: state.tools.clone(),
-        };
         let ReportRegeneration { formats, written } =
-            fema_pipeline::regenerate_report_from_results(results_dir, None, &ctx).map_err(
+            fema_pipeline::regenerate_report_from_results(results_dir, None, ctx).map_err(
                 |err| {
                     anyhow::anyhow!(
                         "regenerating the report for '{}' under {} failed (viewport image {} was not kept): {err}",
-                        state.case.case.name,
+                        stored.case.case.name,
                         results_dir.display(),
                         path.display()
                     )
@@ -277,7 +296,7 @@ pub fn use_in_report(
         anyhow::bail!(
             "the report stage wrote no report files for '{}' under {} \
              (viewport image {} was not kept)",
-            state.case.case.name,
+            stored.case.case.name,
             results_dir.display(),
             path.display()
         );

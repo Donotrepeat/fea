@@ -255,15 +255,24 @@ pub fn shift_invert_lanczos(
     let (factor, shift_eff) = match SparseFactor::factorize(&s0, FactorKind::Spd) {
         Ok(f) => (f, opts.shift),
         Err(SolverError::NotPositiveDefinite) => {
-            debug!("K − σM is not SPD; retrying Cholesky with σ×100, then LU");
-            let sigma_retry = opts.shift * 100.0;
-            let retry = if sigma_retry.is_finite() && sigma_retry != opts.shift {
-                SparseFactor::factorize(&shifted(k, m, sigma_retry)?, FactorKind::Spd).ok()
+            // The σ×100 retry is only useful for σ < 0: for σ ≥ 0 the
+            // Cholesky failure means σ ≥ λ_min(K, M), so 100σ ≥ σ ≥ λ_min
+            // cannot succeed — it would only waste another sparse build +
+            // factorization before falling back to LU.
+            let sigma_retry = if opts.shift < 0.0 {
+                debug!("K − σM is not SPD; retrying Cholesky with σ×100, then LU");
+                let sigma_retry = opts.shift * 100.0;
+                if sigma_retry.is_finite() && sigma_retry != opts.shift {
+                    SparseFactor::factorize(&shifted(k, m, sigma_retry)?, FactorKind::Spd).ok()
+                } else {
+                    None
+                }
             } else {
+                debug!("K − σM is not SPD and σ >= 0 (σ >= λ_min); falling back to LU");
                 None
             };
-            match retry {
-                Some(f) => (f, sigma_retry),
+            match sigma_retry {
+                Some(f) => (f, opts.shift * 100.0),
                 None => (
                     SparseFactor::factorize(&s0, FactorKind::General)?,
                     opts.shift,

@@ -89,10 +89,12 @@ fn garbage_input_is_an_error() {
     );
 }
 
-/// Older-format log (one-line "Mesh stats:", no check lines): counts parse,
-/// metrics are absent (0.0 per the contracts type) and the run is still ok.
+/// Older-format log (one-line "Mesh stats:", no check lines): counts parse
+/// and metrics are absent (0.0 per the contracts type). With no verdict
+/// line at all the run is conservatively *not* ok — unrecognized output
+/// must not silently pass a mesh-quality gate.
 #[test]
-fn older_format_without_checks_is_ok() {
+fn older_format_without_checks_is_flagged_not_ok() {
     let log = "\
 Build  : 8e238d7c1c on Linux
 Exec   : checkMesh
@@ -113,6 +115,6 @@ Mesh has 3 geometrical (non-empty/wedge) directions (1 1 1)
     assert_relative_eq!(summary.max_aspect_ratio, 0.0, epsilon = 0.0);
     assert_relative_eq!(summary.max_skewness, 0.0, epsilon = 0.0);
     assert_relative_eq!(summary.max_non_orthogonality, 0.0, epsilon = 0.0);
-    assert!(summary.ok, "no failures counted");
+    assert!(!summary.ok, "no verdict line means no clean bill");
     assert_eq!(summary.failed_checks, 0);
 }
