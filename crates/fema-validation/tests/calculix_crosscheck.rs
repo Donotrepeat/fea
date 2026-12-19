@@ -43,13 +43,26 @@
 //!   GP order on a case with a known stress gradient (for example inspect
 //!   the four `stresses` rows of one cantilever element against the
 //!   reference-tet `tet4` rule / the analytical bending stress); if ccx
-//!   numbers the GPs in a different corner permutation, permute each
-//!   element's `gp` rows before extrapolation. The 95th-percentile stress
-//!   tolerance (5 %) is deliberately looser than displacement/reaction and
-//!   may mask a permuted-GP bug, so the check must not rely on it alone.
+//!   numbers the GPs in a different corner permutation, the row-by-row check
+//!   below (each printed row vs the stress recomputed from ccx's own
+//!   displacement at the fema tet4 rule's k-th point) fails loudly, so the
+//!   5 % p95 gate is not the only guard.
 //! * **total reaction force** — vector sum of all support reactions, 2 %
 //!   tolerance (vector difference norm relative to the larger resultant norm,
-//!   which also catches sign/component errors).
+//!   which also catches sign/component errors). For the force-loaded
+//!   cantilever the total is *additionally* asserted against the analytic
+//!   applied load `[0, 0, +1000] N`: the exported `*CLOAD` vector comes from
+//!   fema's own load path, so a bug there cancels out of the fema-vs-ccx
+//!   comparison — the analytic assertion keeps that shared path
+//!   independently falsifiable (equilibrium demands the reactions sum to the
+//!   applied load regardless of how it was distributed over the tip nodes).
+//! * **per-integration-point stress rows** — the element with the widest
+//!   `sxx` spread gets each printed row checked against the stress
+//!   recomputed from **ccx's own displacement output** at the fema `tet4`
+//!   rule's k-th point (only print-rounding tolerance applies). This makes
+//!   the W10-15 GP→corner mapping assumption executable: a permuted ccx GP
+//!   numbering fails the row-by-row check loudly, independently of the
+//!   5 % p95 gate.
 //!
 //! `corrupted_deck_reports_input_error` deliberately corrupts an exported
 //! deck and asserts the runner maps ccx's input-error exit into
@@ -66,6 +79,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use approx::assert_relative_eq;
 use common::{Fixture, parse_force_block, relative_error};
 use fema_core::Tool;
 use fema_core::case::{
@@ -144,11 +158,11 @@ fn ccx_reaction_total(dat: &str) -> Vec3 {
 const EXTRAP_DIAG: f64 = 1.927_050_983_124_842_4;
 const EXTRAP_OFF: f64 = -0.309_016_994_374_947_45;
 
-/// Reconstructs nodal von Mises values [Pa] from ccx's integration-point
-/// stresses using the same D15 extrapolation/averaging recipe as fema's
-/// [`recover_stress_strain`]: extrapolate the four GPs to the tet corners,
-/// mid-edge nodes average their edge-end corners, then average at shared
-/// mesh nodes (unweighted).
+/// Reconstructs nodal von Mises values [Pa] from per-element
+/// integration-point stresses using the same D15 extrapolation/averaging
+/// recipe as fema's [`recover_stress_strain`]: extrapolate the four GPs to
+/// the tet corners, mid-edge nodes average their edge-end corners, then
+/// average at shared mesh nodes (unweighted).
 ///
 /// **Assumption (W10-15):** the four stress rows per element are in ccx's
 /// printed GP order `1..=4`, mapped to local corners `0..=3` (GP `k` is
@@ -157,29 +171,13 @@ const EXTRAP_OFF: f64 = -0.309_016_994_374_947_45;
 /// first-real-CI verification plan are documented in the module header; if
 /// ccx uses another corner permutation this function must reorder `gauss`
 /// before applying the shared extrapolation coefficients.
-fn ccx_nodal_von_mises(mesh: &Mesh, result: &CalculixResult) -> Vec<f64> {
+fn rows_to_nodal_von_mises(mesh: &Mesh, rows: &[Vec<[f64; 6]>]) -> Vec<f64> {
     let n_tets = mesh.n_tets();
     let n_nodes = mesh.n_nodes();
-    assert_eq!(
-        result.stress_gp.len(),
-        result.gp_elems.len(),
-        "one element id per integration-point stress row"
-    );
-    let mut per_elem: Vec<Vec<[f64; 6]>> = vec![Vec::new(); n_tets];
-    for (&elem, &stress) in result.gp_elems.iter().zip(&result.stress_gp) {
-        let index = (elem as usize)
-            .checked_sub(1)
-            .unwrap_or_else(|| panic!("CalculiX emitted a zero element id"));
-        assert!(
-            index < n_tets,
-            "CalculiX stress row names element {elem}, but the mesh has {n_tets} tets"
-        );
-        per_elem[index].push(stress);
-    }
-
+    assert_eq!(rows.len(), n_tets, "one row set per mesh element");
     let mut sums = vec![[0.0_f64; 6]; n_nodes];
     let mut counts = vec![0_u32; n_nodes];
-    for (e, gp) in per_elem.iter().enumerate() {
+    for (e, gp) in rows.iter().enumerate() {
         assert_eq!(
             gp.len(),
             4,
@@ -238,9 +236,140 @@ fn read_dat(dir: &Path, stem: &str) -> String {
         .unwrap_or_else(|err| panic!("ccx wrote no readable {}: {err}", path.display()))
 }
 
+/// Recomputes the expected stress at one integration point of one element
+/// from a nodal displacement field, evaluated at the fema `tet4` rule's
+/// `gp`-th point (GP `k` anchored at local corner `k`).
+///
+/// Used with **ccx's own displacement output**, so only print-rounding
+/// tolerance applies: if ccx numbers its integration points in a different
+/// order than the fema rule, the row-by-row comparison fails loudly.
+fn expected_gp_stress(fixture: &Fixture, u: &[Vec3], elem: usize, gp: usize) -> [f64; 6] {
+    let mesh = &fixture.mesh;
+    let tet = &mesh.tets[elem];
+    let coords = tet.map(|n| mesh.nodes[n as usize]);
+    let xi = fema_fem::quadrature::tet4().points[gp];
+    let point = fema_fem::geometry::tet10_point(&coords, xi)
+        .unwrap_or_else(|err| panic!("straight box/annulus tet must evaluate: {err}"));
+    let b = fema_structural::bmatrix::b_matrix(&point.dndx);
+    let material_index = usize::from(fixture.materials.tet_material[elem]);
+    let material = &fixture.materials.materials[material_index].material;
+    let d = fema_structural::d_of_material(material)
+        .unwrap_or_else(|err| panic!("fixture material must be elastic: {err}"));
+    let mut ue = nalgebra::SVector::<f64, 30>::zeros();
+    for (slot, &n) in tet.iter().enumerate() {
+        for (comp, value) in u[n as usize].iter().enumerate() {
+            ue[3 * slot + comp] = *value;
+        }
+    }
+    let stress = d * (b * ue);
+    let mut out = [0.0_f64; 6];
+    for (slot, value) in out.iter_mut().enumerate() {
+        *value = stress[slot];
+    }
+    out
+}
+
+/// Group the printed stress rows per element (the W10-15 order check needs
+/// them grouped the same way [`rows_to_nodal_von_mises`] consumes them).
+fn group_rows(mesh: &Mesh, result: &CalculixResult) -> Vec<Vec<[f64; 6]>> {
+    let n_tets = mesh.n_tets();
+    assert_eq!(
+        result.stress_gp.len(),
+        result.gp_elems.len(),
+        "one element id per integration-point stress row"
+    );
+    let mut per_elem: Vec<Vec<[f64; 6]>> = vec![Vec::new(); n_tets];
+    for (&elem, &stress) in result.gp_elems.iter().zip(&result.stress_gp) {
+        let index = (elem as usize)
+            .checked_sub(1)
+            .unwrap_or_else(|| panic!("CalculiX emitted a zero element id"));
+        assert!(
+            index < n_tets,
+            "CalculiX stress row names element {elem}, but the mesh has {n_tets} tets"
+        );
+        per_elem[index].push(stress);
+    }
+    per_elem
+}
+
+/// The applied load's analytic total-reaction demand: the support reactions
+/// must sum to `-applied` regardless of how the load was distributed.
+fn assert_reaction_matches_analytic_load(
+    label: &str,
+    applied: Vec3,
+    fema_total: Vec3,
+    ccx_total: Vec3,
+) {
+    let expected = scale(applied, -1.0);
+    for (name, total) in [("fema", fema_total), ("ccx", ccx_total)] {
+        let err = vector_relative_error(total, expected);
+        assert!(
+            err <= REACTION_TOL,
+            "{label}: {name} reaction total {:?} N differs from the analytic \
+             applied load {:?} N by {:.2} % (> {:.0} %) — the shared load \
+             distribution path is no longer independently falsifiable",
+            total,
+            expected,
+            100.0 * err,
+            100.0 * REACTION_TOL
+        );
+    }
+}
+
+/// Row-by-row verification of the printed integration-point stresses on the
+/// element with the widest `sxx` spread, against values recomputed from
+/// ccx's own displacement output at the fema tet4 points. Fails loudly on a
+/// permuted ccx GP numbering (W10-15 made executable).
+fn assert_gp_rows_match_fema_tet4_order(fixture: &Fixture, result: &CalculixResult) {
+    let rows = group_rows(&fixture.mesh, result);
+    // Pick the element with the widest sxx spread: its rows differ, so a
+    // permutation cannot hide behind the print rounding.
+    let (elem, spread) = rows
+        .iter()
+        .enumerate()
+        .map(|(e, rows)| {
+            let sxx: Vec<f64> = rows.iter().map(|row| row[0]).collect();
+            let spread = sxx.iter().cloned().fold(f64::MIN, f64::max)
+                - sxx.iter().cloned().fold(f64::MAX, f64::min);
+            (e, spread)
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("at least one element");
+    let scale = rows[elem]
+        .iter()
+        .map(|row| row[0].abs())
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    assert!(
+        spread / scale > 1.0e-2,
+        "the widest-spread element's sxx varies by only {spread:.3e} Pa \
+         (scale {scale:.3e} Pa): the GP-order check is inconclusive on this \
+         output; pick a case with a stronger stress gradient",
+    );
+    for (gp, row) in rows[elem].iter().enumerate() {
+        let expected = expected_gp_stress(fixture, &result.displacement, elem, gp);
+        for (component, (&got, &want)) in row.iter().zip(&expected).enumerate() {
+            let err = relative_error(got, want);
+            assert!(
+                err <= 1.0e-3,
+                "element {} GP {}: printed {} = {got:.6e} vs recomputed \
+                 {want:.6e} from ccx's own displacement — ccx numbers its \
+                 integration points in a different order than the fema tet4 \
+                 rule; permute the rows before extrapolation (W10-15)",
+                elem + 1,
+                gp + 1,
+                ["sxx", "syy", "szz", "sxy", "syz", "sxz"][component],
+            );
+        }
+    }
+}
+
 /// Solves `fixture` with both fema and ccx on the same mesh, prints the
-/// comparison table and asserts the M2-21 tolerances.
-fn crosscheck(label: &str, fixture: &Fixture) {
+/// comparison table and asserts the M2-21 tolerances. `applied` is the
+/// analytic total of the case's loads ([N]) when the case has force loads
+/// (None for pressure-only cases, whose pressure mapping is already
+/// independently verified via `tri_parent`).
+fn crosscheck(label: &str, fixture: &Fixture, applied: Option<Vec3>) {
     let input = fixture.input();
     let ctx = RunContext::new_silent();
     let (model, solution) = solve_static(&input, &ctx).expect("fema structural solve");
@@ -285,7 +414,8 @@ fn crosscheck(label: &str, fixture: &Fixture) {
         .fold(0.0_f64, f64::max);
 
     let our_vm = stress.stress.iter().map(von_mises).collect::<Vec<_>>();
-    let ccx_vm = ccx_nodal_von_mises(&fixture.mesh, &result);
+    let ccx_rows = group_rows(&fixture.mesh, &result);
+    let ccx_vm = rows_to_nodal_von_mises(&fixture.mesh, &ccx_rows);
     let our_vm_p95 = percentile(&our_vm, 0.95);
     let ccx_vm_p95 = percentile(&ccx_vm, 0.95);
 
@@ -352,6 +482,16 @@ fn crosscheck(label: &str, fixture: &Fixture) {
         our_reaction_total,
         ccx_reaction
     );
+
+    // The shared `*CLOAD` path is independently falsifiable: both solvers'
+    // reaction totals must match the analytic applied load.
+    if let Some(applied) = applied {
+        assert_reaction_matches_analytic_load(label, applied, our_reaction_total, ccx_reaction);
+    }
+    // The GP→corner mapping assumption (W10-15) is executable, not just
+    // tolerance-covered: the widest-spread element's rows are checked
+    // against stresses recomputed from ccx's own displacement.
+    assert_gp_rows_match_fema_tet4_order(fixture, &result);
 }
 
 /// Cantilever box `[0, 0.2] × [0, 0.02] × [0, 0.02]` clamped on XMIN with a
@@ -390,7 +530,41 @@ fn cantilever_fixture() -> Fixture {
 fn cantilever_box_matches_calculix() {
     let _ccx = require_tool(Tool::CalculiX);
     let fixture = cantilever_fixture();
-    crosscheck("cantilever box, tip force", &fixture);
+    crosscheck(
+        "cantilever box, tip force",
+        &fixture,
+        Some([0.0, 0.0, -1000.0]),
+    );
+}
+
+/// Ungated self-check of the machinery the ccx row comparison relies on
+/// (needs no ccx): recomputing every element's four integration-point
+/// stresses from **fema's own** displacement via [`expected_gp_stress`] and
+/// applying the shared D15 recipe must reproduce fema's production
+/// `recover_stress_strain` nodal von Mises field. If this fails, the
+/// W10-15 row check itself is broken, not ccx.
+#[test]
+fn gp_stress_helper_reproduces_fema_recovery() {
+    let fixture = cantilever_fixture();
+    let input = fixture.input();
+    let ctx = RunContext::new_silent();
+    let (model, solution) = solve_static(&input, &ctx).expect("fema structural solve");
+    let stress =
+        recover_stress_strain(&input, &model.elasticity, &solution.displacement).expect("recovery");
+
+    let rows: Vec<Vec<[f64; 6]>> = (0..fixture.mesh.n_tets())
+        .map(|e| {
+            (0..4)
+                .map(|gp| expected_gp_stress(&fixture, &solution.displacement, e, gp))
+                .collect()
+        })
+        .collect();
+    let recomputed = rows_to_nodal_von_mises(&fixture.mesh, &rows);
+    let ours: Vec<f64> = stress.stress.iter().map(von_mises).collect();
+    assert_eq!(recomputed.len(), ours.len());
+    for (got, want) in recomputed.iter().zip(&ours) {
+        assert_relative_eq!(got, want, max_relative = 1.0e-9);
+    }
 }
 
 /// Quarter-annulus Lamé cylinder (`ri = 0.05`, `ro = 0.1`, height `0.01`) in
@@ -452,7 +626,7 @@ fn lame_fixture() -> Fixture {
 fn lame_cylinder_matches_calculix() {
     let _ccx = require_tool(Tool::CalculiX);
     let fixture = lame_fixture();
-    crosscheck("Lamé cylinder, internal pressure", &fixture);
+    crosscheck("Lamé cylinder, internal pressure", &fixture, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -684,7 +858,7 @@ fn plate_with_hole_matches_calculix() {
         "the gmsh .msh output must be the mesh source for both solvers"
     );
     let fixture = Fixture::new(loaded.case, mesh);
-    crosscheck("plate with hole, tension", &fixture);
+    crosscheck("plate with hole, tension", &fixture, None);
 }
 
 // ---------------------------------------------------------------------------

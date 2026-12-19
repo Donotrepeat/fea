@@ -80,7 +80,8 @@ struct SceneState {
     contour: Option<ContourKey>,
     /// `(animation active, factor bits)` baked into the current scene
     /// (M4-19): when animation is active the factor changes every frame and
-    /// forces a scene rebuild/repaint; toggling animate off stops it.
+    /// drives the positions-only fast path (or a full rebuild when other
+    /// things changed too); toggling animate off stops it.
     animation: Option<(bool, u64)>,
     /// Hash key of the colored line overlay last pushed to the viewport
     /// (M4-20/M4-22 glyphs/streamlines/original wireframe).
@@ -869,8 +870,20 @@ fn update_scene_at(
     let contour_changed = scene.contour.as_ref() != Some(&now_key);
     let result_display = state.view.display == DisplayMode::Result;
 
+    // Cache check (W8-11), hoisted so the animation fast path below can
+    // gate on it too: the cached base matches when the sources did not
+    // change.
+    let base_matches = scene.base.as_ref().is_some_and(|cached| {
+        if result_skin.is_some() {
+            cached.matches(None, None, result_skin.as_ref())
+        } else {
+            cached.matches(state.mesh.as_ref(), state.geometry.as_ref(), None)
+        }
+    });
+
     // M4-19: deformation/animation state. While animating, the phase factor
-    // changes every frame and must rebuild the exhausted scene; toggling
+    // changes every frame and must update the deformed scene (fast path
+    // below when nothing else changed, full rebuild otherwise); toggling
     // animate off changes back to the static factor and stops the loop.
     let animation_active = crate::panels::results::deformation_animation_active(state);
     let animation_factor = crate::panels::results::deform_factor_for_state(state, time);
@@ -883,8 +896,49 @@ fn update_scene_at(
         Some(previous) => previous != animation_state,
     };
     if animation_changed {
-        bump_if_current(state, scene);
         scene.animation = Some(animation_state);
+        // M4-19 positions-only fast path: while ONLY the animation phase
+        // changed (same sources and view settings, no contour edit, no
+        // enabled section plane, built scene current), the full rebuild is
+        // unnecessary — `apply_deformation_to_scene` overwrites the built
+        // scene's positions/normals/line positions with the new phase's
+        // deformed positions (byte-identical to what a full rebuild would
+        // produce, same function), and the renderer rewrites its existing
+        // geometry/line buffers in place: no flat expansion, no GPU buffer
+        // re-creation, no full scene upload. The picker BVH is deliberately
+        // NOT rebuilt (that is the expensive part); picking/hover against
+        // the last full rebuild's BVH during the animation is acceptable.
+        // Toggling the animation off fails the `animation_active` gate, so
+        // the stop always takes the full rebuild path once (fresh BVH,
+        // fresh upload) and nothing stale persists.
+        if animation_active
+            && !structural
+            && !contour_changed
+            && result_display
+            && state
+                .view
+                .section
+                .as_ref()
+                .is_none_or(|section| !section.enabled)
+            && let Some(deformed) = crate::panels::results::deformed_skin_positions(state, time)
+            && let Some(cached) = scene.base.as_ref()
+            && base_matches
+            && let Some((version, data)) = scene.built.as_mut()
+            && *version == state.scene_version
+        {
+            // The built scene is current (gate above), so this bump mirrors
+            // `bump_if_current` exactly-once semantics.
+            state.touch_scene();
+            crate::scene::apply_deformation_to_scene(data, &cached.base.skin, &deformed);
+            *version = state.scene_version;
+            if viewport.update_positions_for_version(state.scene_version, data) {
+                return;
+            }
+            // No matching uploaded buffers (e.g. nothing uploaded yet): fall
+            // through to the full rebuild at the version just bumped.
+        } else {
+            bump_if_current(state, scene);
+        }
     }
 
     // M4-18 fast color path: only contour colors changed while the scene
@@ -892,8 +946,10 @@ fn update_scene_at(
     // selections that bumped scene_version above): recompute vertex colors
     // and rewrite only the renderer's color buffer — no rebuild, no full
     // scene upload. Section-clipped scenes need the clipping re-run, so they
-    // take the rebuild path below.
+    // take the rebuild path below. A simultaneous animation phase change
+    // also needs new positions, so that combination takes the rebuild path.
     if !structural
+        && !animation_changed
         && contour_changed
         && result_display
         && state
@@ -946,14 +1002,8 @@ fn update_scene_at(
             .built
             .as_ref()
             .is_none_or(|(_, data)| data.positions.is_empty());
-        // Cache check (W8-11): keep the base when the sources did not change.
-        let base_matches = scene.base.as_ref().is_some_and(|cached| {
-            if result_skin.is_some() {
-                cached.matches(None, None, result_skin.as_ref())
-            } else {
-                cached.matches(state.mesh.as_ref(), state.geometry.as_ref(), None)
-            }
-        });
+        // Cache check (W8-11): keep the base when the sources did not change
+        // (computed above, before the animation fast path).
         if !base_matches {
             let base = match &result_skin {
                 Some(skin) => crate::scene::scene_base_from_skin((**skin).clone()),
@@ -2116,12 +2166,9 @@ mod tests {
         assert_ne!(overlay_key(&state), second);
     }
 
-    /// M4-19: while mode animation is active the scene rebuilds each frame
-    /// with the changed phase; toggling `animate` off returns to the static
-    /// deformed shape once, after which time changes no longer bump
-    /// `scene_version` (the repaint loop stops).
-    #[test]
-    fn mode_animation_rebuilds_each_frame_and_stops_when_toggled_off() {
+    /// Modal-results state for the M4-19 animation tests: a 1×1×1 box mesh
+    /// with one mode-shape step (uniform +x displacement of 0.1).
+    fn modal_animation_state() -> AppState {
         use fema_core::case::AnalysisKind;
         use fema_post::results::{Field, Location, ResultMesh, ResultSet, ResultStep};
         use fema_post::summary::{StaticSummary, Summary};
@@ -2151,7 +2198,7 @@ mod tests {
             }],
             summary: Summary::StructuralStatic(StaticSummary::default()),
         };
-        let mut state = AppState {
+        AppState {
             mesh: Some(mesh),
             results: Some(crate::state::LoadedResults {
                 dir: PathBuf::from("/unused-modal"),
@@ -2160,27 +2207,50 @@ mod tests {
                 step: 0,
             }),
             ..AppState::for_tests()
-        };
+        }
+    }
+
+    /// Arms the mode animation on `state` (result display, scale 1, 1 Hz).
+    fn arm_mode_animation(state: &mut AppState) {
         state.view.display = DisplayMode::Result;
         state.view.deform_scale = 1.0;
         state.view.animate = true;
         state.view.animate_hz = 1.0;
         state.scene_version = 1;
         state.touch_scene();
+    }
+
+    /// M4-19: while mode animation is active only the deformed vertex
+    /// positions are rewritten in place each frame (one version bump, no
+    /// full upload, no picker rebuild); toggling `animate` off returns to
+    /// the static deformed shape via one full rebuild, after which time
+    /// changes no longer bump `scene_version` (the repaint loop stops).
+    #[test]
+    fn mode_animation_updates_positions_in_place_and_stops_when_toggled_off() {
+        let mut state = modal_animation_state();
+        arm_mode_animation(&mut state);
 
         let mut viewport = crate::render::Viewport::new();
         let mut scene = SceneState::default();
         update_scene_at(&mut state, &mut viewport, &mut scene, 0.0, 1.0);
         let version_start = state.scene_version;
         let uploads_start = viewport.uploads();
+        let updates_start = viewport.position_updates();
         assert!(crate::panels::results::deformation_animation_active(&state));
 
-        // Quarter period later the sine phase changes: one bump + upload.
+        // Quarter period later the sine phase changes: one bump + one
+        // in-place position rewrite — no full upload, no BVH rebuild.
         update_scene_at(&mut state, &mut viewport, &mut scene, 0.25, 1.0);
         assert_eq!(state.scene_version, version_start + 1);
-        assert_eq!(viewport.uploads(), uploads_start + 1);
+        assert_eq!(
+            viewport.uploads(),
+            uploads_start,
+            "the fast path must not re-upload the scene"
+        );
+        assert_eq!(viewport.position_updates(), updates_start + 1);
 
-        // Toggle animate off: one rebuild to the static shape, then stable.
+        // Toggle animate off: one full rebuild to the static shape (fresh
+        // picker, fresh upload), then stable.
         state.view.animate = false;
         update_scene_at(&mut state, &mut viewport, &mut scene, 0.5, 1.0);
         assert!(!crate::panels::results::deformation_animation_active(
@@ -2188,12 +2258,145 @@ mod tests {
         ));
         let version_static = state.scene_version;
         let uploads_static = viewport.uploads();
+        assert_eq!(
+            uploads_static,
+            uploads_start + 1,
+            "stopping the animation must fall back to one full rebuild"
+        );
+        assert_eq!(
+            viewport.position_updates(),
+            updates_start + 1,
+            "the stop rebuild must not go through the fast path"
+        );
         update_scene_at(&mut state, &mut viewport, &mut scene, 0.75, 1.0);
         assert_eq!(
             state.scene_version, version_static,
             "no animation repaint/bump after toggling off"
         );
         assert_eq!(viewport.uploads(), uploads_static);
+    }
+
+    /// M4-19: the positions-only fast path must leave the built scene
+    /// byte-identical to a full rebuild at the same phase — the expansion
+    /// and deformation run the same code, only the upload differs.
+    #[test]
+    fn animation_fast_path_matches_full_rebuild() {
+        let time = 0.25; // sin(TAU·t) = 1: full amplitude.
+
+        // Slow path: nothing is built yet, so the single call takes the
+        // full rebuild at `time`.
+        let mut slow_state = modal_animation_state();
+        arm_mode_animation(&mut slow_state);
+        let mut slow_viewport = crate::render::Viewport::new();
+        let mut slow_scene = SceneState::default();
+        update_scene_at(
+            &mut slow_state,
+            &mut slow_viewport,
+            &mut slow_scene,
+            time,
+            1.0,
+        );
+        let (_, slow) = slow_scene.built.as_ref().expect("slow scene built");
+
+        // Fast path: full rebuild at t = 0, then one in-place frame to the
+        // same phase.
+        let mut fast_state = modal_animation_state();
+        arm_mode_animation(&mut fast_state);
+        let mut fast_viewport = crate::render::Viewport::new();
+        let mut fast_scene = SceneState::default();
+        update_scene_at(
+            &mut fast_state,
+            &mut fast_viewport,
+            &mut fast_scene,
+            0.0,
+            1.0,
+        );
+        let uploads_before = fast_viewport.uploads();
+        let undeformed = fast_scene
+            .built
+            .as_ref()
+            .expect("fast scene built")
+            .1
+            .positions
+            .clone();
+        update_scene_at(
+            &mut fast_state,
+            &mut fast_viewport,
+            &mut fast_scene,
+            time,
+            1.0,
+        );
+        let (_, fast) = fast_scene.built.as_ref().expect("fast scene built");
+        assert_eq!(
+            fast_viewport.uploads(),
+            uploads_before,
+            "the fast frame must not re-upload the scene"
+        );
+        assert_eq!(fast_viewport.position_updates(), 1);
+
+        // Byte-identical geometry (positions moved: the phase went from
+        // factor 0 to 1, so this really compares deformed data).
+        assert_eq!(slow.positions, fast.positions);
+        assert_eq!(slow.normals, fast.normals);
+        assert_eq!(slow.line_positions, fast.line_positions);
+        assert_eq!(slow.indices, fast.indices);
+        assert_eq!(slow.colors, fast.colors);
+        assert_eq!(slow.bounds, fast.bounds);
+        // And the phase really deformed the fast scene (not a no-op copy):
+        // every vertex moved +0.1 in x like the slow scene's field.
+        assert_ne!(fast.positions, undeformed);
+        assert!(
+            fast.positions
+                .iter()
+                .zip(&undeformed)
+                .all(|(moved, base)| moved[0] > base[0])
+        );
+    }
+
+    /// M4-19: a view-settings change mid-animation (here a selection, which
+    /// is structural) falls back to the full rebuild path — one upload and
+    /// a fresh picker — and the next animation frame resumes the fast path.
+    #[test]
+    fn animation_falls_back_to_full_rebuild_on_view_change() {
+        let mut state = modal_animation_state();
+        arm_mode_animation(&mut state);
+        let mut viewport = crate::render::Viewport::new();
+        let mut scene = SceneState::default();
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.0, 1.0);
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.25, 1.0);
+        let uploads_before = viewport.uploads();
+        let updates_before = viewport.position_updates();
+
+        // Selection change mid-animation: structural, so the full rebuild
+        // runs (fresh upload + fresh picker), never the fast path.
+        state.selection.faces.insert(1);
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.3, 1.0);
+        assert_eq!(
+            viewport.uploads(),
+            uploads_before + 1,
+            "a selection change mid-animation must fully rebuild"
+        );
+        assert_eq!(
+            viewport.position_updates(),
+            updates_before,
+            "the rebuild must not go through the fast path"
+        );
+        assert!(
+            scene
+                .picker
+                .as_ref()
+                .is_some_and(|picker| !picker.is_empty()),
+            "the picker is rebuilt with the scene"
+        );
+
+        // The animation continues: the next frame is fast again.
+        update_scene_at(&mut state, &mut viewport, &mut scene, 0.35, 1.0);
+        assert_eq!(
+            viewport.uploads(),
+            uploads_before + 1,
+            "animation resumes the positions-only fast path"
+        );
+        assert_eq!(viewport.position_updates(), updates_before + 1);
     }
 
     /// M4-02 wiring: one frame of viewport navigation input maps to the

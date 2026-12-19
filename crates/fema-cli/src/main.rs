@@ -2,7 +2,8 @@
 //!
 //! Wires the clap CLI (`cli`), the terminal progress printer (`printer`) and
 //! the commands (`commands`): tracing to stderr, Ctrl-C → [`CancelToken`]
-//! cancellation (a second Ctrl-C exits immediately), and the exit-code
+//! cancellation (further presses only remind — the cancellation path is
+//! bounded and kills the tool's process group), and the exit-code
 //! mapping of contracts §15 (0 ok · 1 runtime failure · 2 usage/validation ·
 //! 3 missing external tool · 130 cancelled).
 
@@ -33,8 +34,11 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    // Ctrl-C: the first press cancels the run cooperatively; the second
-    // exits immediately with 130 (the user wants out, no cleanup).
+    // Ctrl-C: the first press cancels the run cooperatively. Further
+    // presses only remind: the cancellation path is bounded
+    // (`run_streaming` SIGTERMs the tool's whole process group and
+    // SIGKILLs it after a 2 s grace), so a hard exit here would orphan a
+    // multi-minute solver rather than end it.
     let cancel = CancelToken::new();
     let pressed = Arc::new(AtomicBool::new(false));
     {
@@ -42,8 +46,14 @@ fn main() -> ExitCode {
         let pressed = Arc::clone(&pressed);
         let _ = ctrlc::set_handler(move || {
             if ctrl_c_pressed(&pressed) {
-                std::process::exit(EXIT_CANCELLED);
+                eprintln!(
+                    "fema: already cancelling — the external tool's process \
+                     group is being terminated (SIGKILL within 2 s if it \
+                     does not exit)"
+                );
+                return;
             }
+            eprintln!("fema: cancelling…");
             cancel.cancel();
         });
     }
@@ -109,10 +119,11 @@ const EXIT_FAILURE: i32 = 1;
 /// Exit code: cancelled by Ctrl-C (contracts §15).
 const EXIT_CANCELLED: i32 = 130;
 
-/// One Ctrl-C press handler decision: `true` on the *second* press (the
-/// process should exit immediately), `false` on the first.
+/// One Ctrl-C press handler decision: `true` on any press after the first
+/// (prints the reminder that teardown is already in progress), `false` on
+/// the first.
 ///
-/// Pure so the double-press logic is unit-testable without real signals.
+/// Pure so the repeat-press logic is unit-testable without real signals.
 fn ctrl_c_pressed(pressed: &AtomicBool) -> bool {
     pressed.swap(true, Ordering::SeqCst)
 }

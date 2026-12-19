@@ -10,7 +10,11 @@
 //! 2. Create the results directory (default `<case-dir>/<name>.results/`,
 //!    overridable with `RunOptions::results_dir`) and copy the case file to
 //!    `case.toml`. An existing results directory is *reused*: its files are
-//!    overwritten, nothing is wiped.
+//!    overwritten, nothing is wiped. Note that files a previous run wrote
+//!    but the new run does not reclaim (e.g. older `vtk/mode_XXX.vtu` files
+//!    from a run with more modes requested) stay on disk next to the fresh
+//!    manifest — `manifest.json` is the authoritative list of the current
+//!    run's files; anything it does not list is stale.
 //! 3. Wrap the run context's progress sink in a [`FileLogSink`] appending
 //!    every subsequent event (validation warnings, stage timings, tool
 //!    output, residuals) to `logs/fema.log`. Validation warnings are

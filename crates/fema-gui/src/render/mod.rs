@@ -379,6 +379,8 @@ pub struct Viewport {
     needs_redraw: bool,
     /// Number of in-place vertex-color updates applied (M4-18 fast path).
     color_updates: u64,
+    /// Number of in-place vertex-position updates applied (M4-19 fast path).
+    position_updates: u64,
     /// Signature and texture id of the last completed render.
     last: Option<(RenderSignature, egui::TextureId)>,
 }
@@ -400,6 +402,7 @@ impl Viewport {
             hover: None,
             needs_redraw: true,
             color_updates: 0,
+            position_updates: 0,
             last: None,
         }
     }
@@ -569,6 +572,66 @@ impl Viewport {
     #[must_use]
     pub fn color_updates(&self) -> u64 {
         self.color_updates
+    }
+
+    /// Replaces only the scene mesh's vertex positions, normals and
+    /// edge-line positions (M4-19 animation fast path): the renderer's
+    /// geometry/line vertex buffers are rewritten in place without
+    /// re-uploading colors/indices, the pending scene copy is kept in sync
+    /// for a later renderer rebuild, and a redraw is requested. Everything
+    /// else in `scene` (colors, indices, face ranges, bounds) is ignored —
+    /// the caller guarantees it is unchanged.
+    ///
+    /// Like [`Viewport::update_colors_for_version`], `scene_version` is
+    /// recorded in the upload tracker when the update applied, so the next
+    /// [`Viewport::upload`] for that version does not re-upload. The scene
+    /// upload counter ([`Viewport::uploads`]) is not incremented; the
+    /// number of successful updates is tracked by
+    /// [`Viewport::position_updates`]. The hover overlay cache is
+    /// invalidated so the overlay rebuilds from the new positions.
+    ///
+    /// Returns whether the positions were applied to the pending scene or
+    /// the GPU buffers.
+    pub fn update_positions_for_version(&mut self, scene_version: u64, scene: &SceneData) -> bool {
+        let mut updated = false;
+        if let Some(pending) = &mut self.pending_scene
+            && pending.positions.len() == scene.positions.len()
+            && pending.normals.len() == scene.normals.len()
+            && pending.line_positions.len() == scene.line_positions.len()
+        {
+            pending.positions.clone_from_slice(&scene.positions);
+            pending.normals.clone_from_slice(&scene.normals);
+            pending
+                .line_positions
+                .clone_from_slice(&scene.line_positions);
+            updated = true;
+        }
+        if let Some(renderer) = &mut self.renderer {
+            updated |= renderer.update_vertex_positions(
+                &scene.positions,
+                &scene.normals,
+                &scene.line_positions,
+            );
+        }
+        if updated {
+            self.position_updates += 1;
+            self.hover = None;
+            self.needs_redraw = true;
+            self.tracker.record_version(scene_version);
+        } else {
+            warn!(
+                vertices = scene.positions.len(),
+                "vertex position update skipped: no uploaded mesh of matching size"
+            );
+        }
+        updated
+    }
+
+    /// Number of in-place vertex-position updates applied so far (M4-19
+    /// fast path counter; CPU-side test hook).
+    #[must_use]
+    pub fn position_updates(&self) -> u64 {
+        self.position_updates
     }
 
     /// Requests a re-render on the next frame (for dirty flags outside the
@@ -1064,5 +1127,72 @@ mod tests {
                 .is_none()
         );
         assert_eq!(viewport.color_updates(), 2);
+    }
+
+    /// M4-19: the positions-only fast path rewrites the pending scene's
+    /// positions/normals/line positions in place, requests a redraw without
+    /// incrementing the full scene upload counter, consumes the external
+    /// scene_version bump (the matching later upload is skipped) and
+    /// rejects a mismatched length cleanly.
+    #[test]
+    fn update_positions_is_fast_and_keeps_pending_scene_in_sync() {
+        let mesh = box_mesh::box_mesh(&BoxMeshSpec {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            divisions: [1, 1, 1],
+        });
+        let skin = fema_post::viz::extract_skin(&mesh);
+        let data = SceneData::from_skin(&skin);
+
+        let mut viewport = Viewport::new();
+        viewport.upload(4, &data);
+        assert_eq!(viewport.uploads(), 1);
+        assert_eq!(viewport.position_updates(), 0);
+
+        // A deformed copy: same structure, moved positions (and moved edge
+        // lines), recomputed normals.
+        let mut moved = data.clone();
+        for position in &mut moved.positions {
+            position[0] += 0.25;
+        }
+        for position in &mut moved.line_positions {
+            position[1] += 0.25;
+        }
+        moved.normals = smooth_normals(&moved.positions, &moved.indices);
+
+        assert!(viewport.update_positions_for_version(5, &moved));
+        assert_eq!(
+            viewport.uploads(),
+            1,
+            "position update does not upload scene"
+        );
+        assert_eq!(viewport.position_updates(), 1);
+        assert!(viewport.needs_redraw);
+        let pending = viewport.pending_scene.as_ref().expect("pending scene kept");
+        assert_eq!(pending.positions, moved.positions);
+        assert_eq!(pending.normals, moved.normals);
+        assert_eq!(pending.line_positions, moved.line_positions);
+        // Everything the fast path must not touch stays as uploaded.
+        assert_eq!(pending.colors, data.colors);
+        assert_eq!(pending.indices, data.indices);
+
+        // The version was recorded: the matching later upload is skipped.
+        viewport.upload(5, &moved);
+        assert_eq!(viewport.uploads(), 1, "recorded version skips full upload");
+
+        // Wrong length: ignored (no counter bump, pending scene unchanged).
+        let mut short = moved.clone();
+        short.positions.pop();
+        short.normals.pop();
+        assert!(!viewport.update_positions_for_version(6, &short));
+        assert_eq!(viewport.position_updates(), 1);
+        assert_eq!(
+            viewport
+                .pending_scene
+                .as_ref()
+                .expect("pending scene kept")
+                .positions,
+            moved.positions
+        );
     }
 }

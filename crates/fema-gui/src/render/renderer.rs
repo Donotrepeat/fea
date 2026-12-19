@@ -441,6 +441,10 @@ pub struct Renderer {
     /// Camera/view/size of the last successful interactive render, used to
     /// re-render fresh overlay-free captures without mutating the viewport.
     last_render: Option<RenderInputs>,
+    /// Reused staging storage for in-place position updates (M4-19 fast
+    /// path): holds the interleaved `GeometryVertex` rows written to the
+    /// mesh vertex buffer each animation frame.
+    geometry_scratch: Vec<GeometryVertex>,
 }
 
 impl Renderer {
@@ -742,6 +746,7 @@ impl Renderer {
             texture: None,
             last_image: None,
             last_render: None,
+            geometry_scratch: Vec::new(),
         })
     }
 
@@ -899,6 +904,85 @@ impl Renderer {
         true
     }
 
+    /// Rewrites only the uploaded scene's vertex positions/normals (and the
+    /// edge-line positions) in place (M4-19 animation fast path): colors,
+    /// indices and all other buffers stay untouched; the existing GPU
+    /// buffers are written via `queue.write_buffer`, never recreated. The
+    /// interleaved `GeometryVertex` layout (position + normal, stride 24)
+    /// is identical to [`Renderer::upload`]'s.
+    ///
+    /// Returns `true` when the buffers were written; `false` when no mesh
+    /// is uploaded or the lengths do not match the uploaded buffers (the
+    /// caller then falls back to a full [`Renderer::upload`]).
+    pub fn update_vertex_positions(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        line_positions: &[[f32; 3]],
+    ) -> bool {
+        let Some(mesh) = self.mesh.as_ref() else {
+            return false;
+        };
+        if positions.len() != mesh.vertex_count {
+            warn!(
+                expected = mesh.vertex_count,
+                actual = positions.len(),
+                "vertex position update has the wrong length; keeping the uploaded geometry"
+            );
+            return false;
+        }
+        if normals.len() != positions.len() {
+            warn!(
+                expected = positions.len(),
+                actual = normals.len(),
+                "vertex position update has mismatched normals; keeping the uploaded geometry"
+            );
+            return false;
+        }
+        // The edge-line buffer must exist and have the exact byte size the
+        // new line positions would occupy; anything else needs a full
+        // upload (indices/colors are not touched here, so the counts must
+        // already agree).
+        if !line_positions.is_empty() {
+            let expected = (line_positions.len() * std::mem::size_of::<LineVertex>()) as u64;
+            let size_matches = self
+                .lines
+                .as_ref()
+                .is_some_and(|lines| lines.vertex.size() == expected);
+            if !size_matches {
+                warn!(
+                    expected_bytes = expected,
+                    "vertex position update has no matching line buffer; keeping the uploaded geometry"
+                );
+                return false;
+            }
+        }
+        // Staging rows are reused across frames (no per-frame allocation
+        // beyond the first); the mesh vertex buffer has COPY_DST (see
+        // `create_drawable`) so a write does not recreate it.
+        self.geometry_scratch.clear();
+        self.geometry_scratch.extend(
+            positions
+                .iter()
+                .zip(normals)
+                .map(|(&position, &normal)| GeometryVertex { position, normal }),
+        );
+        let vertex = &mesh.vertex;
+        self.queue
+            .write_buffer(vertex, 0, bytemuck::cast_slice(&self.geometry_scratch));
+        if !line_positions.is_empty()
+            && let Some(lines) = self.lines.as_ref()
+        {
+            let bytes: &[u8] = bytemuck::cast_slice(line_positions);
+            self.queue.write_buffer(&lines.vertex, 0, bytes);
+        }
+        debug!(
+            vertices = positions.len(),
+            "vertex positions updated in place"
+        );
+        true
+    }
+
     /// Uploads the hovered-face overlay (task M4-05, additive to M4-03).
     ///
     /// `None` clears the overlay. The overlay is a *separate small buffer*
@@ -982,11 +1066,13 @@ impl Renderer {
         if index_data.is_empty() {
             return None;
         }
+        // COPY_DST so the animation fast path can rewrite positions in place
+        // (`queue.write_buffer`) instead of recreating the buffers.
         let vertex = Self::buffer_with_data(
             device,
             &format!("fema {label} vertices"),
             vertex_data,
-            wgpu::BufferUsages::VERTEX,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         );
         let color = color_data.map(|data| {
             Self::buffer_with_data(

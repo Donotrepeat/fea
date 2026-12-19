@@ -27,6 +27,11 @@ fema-testkit.workspace = true
 fema-geometry.workspace = true
 fema-mesh.workspace = true
 fema-post.workspace = true
+# Integration tests re-evaluate element quantities (shape gradients at the
+# tet4 integration points) to independently verify exported/imported
+# per-integration-point data against fema's own conventions.
+fema-fem.workspace = true
+nalgebra.workspace = true
 libm.workspace = true
 
 [features]

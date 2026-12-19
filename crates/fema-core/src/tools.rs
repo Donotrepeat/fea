@@ -436,6 +436,10 @@ fn expand_tilde(path: &Path) -> PathBuf {
 // ------------------------------------------------------------ version run ---
 
 /// Runs a version probe with a timeout, returning its stdout+stderr.
+///
+/// Both pipes are drained by reader threads while the child runs: a probe
+/// that prints more than the pipe buffer (~64 KB) would otherwise block on
+/// write and turn a quick version line into a full timeout.
 fn run_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
@@ -446,15 +450,21 @@ fn run_with_timeout(
     let mut child = cmd.spawn()?;
     let mut stdout = child.stdout.take().expect("stdout was just piped");
     let mut stderr = child.stderr.take().expect("stderr was just piped");
+    let out_handle = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut err = Vec::new();
+        let _ = stderr.read_to_end(&mut err);
+        err
+    });
 
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait()? {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let _ = stdout.read_to_end(&mut out);
-            let _ = stderr.read_to_end(&mut err);
-            return Ok((status, out, err));
+            break status;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -465,7 +475,16 @@ fn run_with_timeout(
             ));
         }
         std::thread::sleep(VERSION_POLL);
-    }
+    };
+    // The readers see EOF once the child (and any descendants holding the
+    // write end) are gone, so they finish shortly after exit/kill.
+    let out = out_handle
+        .join()
+        .unwrap_or_else(|_| panic!("stdout reader panicked"));
+    let err = err_handle
+        .join()
+        .unwrap_or_else(|_| panic!("stderr reader panicked"));
+    Ok((status, out, err))
 }
 
 /// Runs a prepared version-probe [`Command`] with [`VERSION_TIMEOUT`] and
