@@ -24,6 +24,7 @@ written so that a coding agent that has never seen `spec.md` can complete it.
 | `M4-gui.md` | Desktop GUI (26) |
 | `M5-cfd.md` | OpenFOAM backend, CFD benchmarks (22) |
 | `dependency-graph.md` | Full task-level Mermaid graph |
+| `how-to-use.md` | End-user guide: case files, CLI, GUI, materials, results and reports |
 
 ## How to use this plan (instructions for the orchestrating agent)
 
@@ -243,7 +244,7 @@ summary/quality-report printing of `Summary`/`MeshQualityReport`.
 | D11 | **CFD geometry limits** | Internal flow needs a *closed* cavity: inlets and outlets must be modelled as faces of the part. External flow must point along a principal axis (±x/±y/±z) in v1. Validation errors explain both. Snappy runs serially in v1; only the solver runs in parallel. |
 | D12 | **STL units** | STL has no units, so there's an optional `[geometry] stl_scale` (e.g. 0.001 for mm). Everything is still SI internally. STEP gets converted to metres by Gmsh/OCC. |
 | D13 | **Result storage** | `manifest.json` + `summary.json` + raw little-endian arrays (no extra serialization crate, trivial to read). VTU (XML, base64 binary) for ParaView. |
-| D14 | **Direct-solver memory** | Big 3D meshes can make sparse Cholesky memory-hungry (fill-in). Mitigation: AMD ordering, `info!` log of n_eq/nnz, and a warning above 1.5 M equations. An iterative PCG fallback is a possible later addition (not planned in v1). |
+| D14 | **Direct-solver memory** | Big 3D meshes can make sparse Cholesky memory-hungry (fill-in). Before any direct factorization we compute the symbolic fill count `nnz(L)` with AMD ordering **without materialising `L`** and compare the estimated peak (numeric values + symbolic structure + workspace, 15 % margin) against `[solver] max_memory_mb` or 70 % of `MemAvailable`. `[solver] method = "auto"` (default) uses direct Cholesky when it fits and otherwise falls back to Jacobi-preconditioned CG (`"pcg"`); `"direct"` refuses with a `MemoryBudget` error, `"pcg"` always iterates. PCG controls: `pcg_tolerance` (default 1e-8), `pcg_max_iterations` (default 5000). Modal shift-invert still requires a factorization, so it uses the same budget guard but has no PCG path. The GUI runs pipeline jobs in an isolated child process/systemd user scope with `MemoryMax`/`MemorySwapMax=0`, so an OOM kill cannot take down the GUI or its terminal multiplexer. |
 | D15 | **Stress smoothing** | Gauss-point stresses get extrapolated to corners (4×4 matrix), mid-nodes get the average of their edge corners, then everything is averaged at nodes. Safety factor uses averaged von Mises. The unaveraged Gauss peak is reported too. |
 | D16 | **GUI rendering** | Render the 3D scene into an **offscreen wgpu texture (colour + depth, 4× MSAA resolved)** and show it as an egui image. That gives a depth buffer, easy screenshots, and no dependency on egui's render pass. Always use eframe's re-exported `wgpu` to avoid version mismatch (eframe 0.37 ↔ wgpu 30). Picking uses a CPU BVH ray cast, not a GPU ID buffer. |
 | D17 | **Implicit group `all`** | `all` = every volume. Materials with no `groups` apply to `all`. The spec examples reference groups (`body`, `fins`) that aren't defined there; those count as user errors with good diagnostics. |

@@ -543,7 +543,14 @@ pub struct SolverSpec {
     pub iterations: Option<u32>,             // CFD steady iterations (default 1000)
     pub processes: Option<u32>,              // CFD MPI ranks (default 1 = serial)
     pub residual_tolerance: Option<f64>,     // CFD residualControl (default 1e-5)
+    pub method: Option<SolverMethod>,        // auto (default) | direct | pcg
+    pub max_memory_mb: Option<u64>,          // direct-factor memory cap (MiB; None = 70 % available)
+    pub pcg_tolerance: Option<f64>,          // default 1e-8
+    pub pcg_max_iterations: Option<u32>,     // default 5000
 }
+// derive: Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize
+#[serde(rename_all = "snake_case")]
+pub enum SolverMethod { #[default] Auto, Direct, Pcg }
 
 // derive: Debug, Clone, PartialEq, Serialize, Deserialize ; #[serde(deny_unknown_fields, default)]
 pub struct OutputSpec {
@@ -967,21 +974,44 @@ impl SparseFactor {
     /// Spd: faer `sp_cholesky(Side::Lower)` (AMD ordering built in). On failure returns
     /// SolverError::NotPositiveDefinite. General: `sp_lu()`.
     pub fn factorize(a: &SpMat, kind: FactorKind) -> Result<SparseFactor, SolverError>;
+    pub fn factorize_checked(a: &SpMat, kind: FactorKind, budget: Option<&MemoryBudget>) -> Result<SparseFactor, SolverError>;
     pub fn kind(&self) -> FactorKind;
     pub fn solve_in_place(&self, b: &mut [f64]);
     pub fn n(&self) -> usize;
 }
 pub trait LinearOperator: Sync { fn n(&self) -> usize; fn apply(&self, x: &[f64], y: &mut [f64]); }
+// Memory guard + SPD method selection (additive):
+pub struct FactorMemoryEstimate { pub l_nnz: u64, pub estimated_bytes: u64 }
+pub struct MemoryInfo { pub total_bytes: u64, pub available_bytes: u64, pub swap_total_bytes: u64, pub swap_free_bytes: u64 }
+pub struct MemoryBudget { pub limit_bytes: u64, pub available_bytes: Option<u64> }
+pub fn estimate_spd_factor_memory(a: &SpMat) -> Result<FactorMemoryEstimate, SolverError>;
+pub fn solve_memory_budget(config_limit_mb: Option<u64>, info: Option<&MemoryInfo>) -> Option<MemoryBudget>;
+pub enum LinearMethod { Direct, Pcg }
+pub struct PcgOptions { pub tolerance: f64, pub max_iterations: u32 }
+pub struct PcgStats { pub iterations: u64, pub residual: f64, pub converged: bool }
+pub struct SpdSolveOptions { pub method: SolverMethod, pub max_memory_mb: Option<u64>, pub pcg: PcgOptions }
+pub fn plan_spd_solve(a: &SpMat, opts: &SpdSolveOptions) -> Result<SpdSolvePlan, SolverError>;
+pub fn solve_spd_system(a: &SpMat, b: Vec<f64>, opts: &SpdSolveOptions, cancel: &CancelToken,
+    on_pcg_iteration: &mut dyn FnMut(u64, f64)) -> Result<SpdSolveOutcome, SolverError>;
+pub fn solve_spd_with_plan(a: &SpMat, b: Vec<f64>, opts: &SpdSolveOptions, plan: SpdSolvePlan,
+    cancel: &CancelToken, on_pcg_iteration: &mut dyn FnMut(u64, f64)) -> Result<SpdSolveOutcome, SolverError>;
+pub fn pcg_solve(a: &SpMat, b: &[f64], opts: &PcgOptions, cancel: &CancelToken,
+    on_iteration: &mut dyn FnMut(u64, f64)) -> Result<(Vec<f64>, PcgStats), SolverError>;
 // derive: Debug, thiserror::Error
 pub enum SolverError {
     #[error("matrix is not positive definite (model is probably insufficiently constrained: rigid-body motion possible)")]
     NotPositiveDefinite,
     #[error("matrix is singular")] Singular,
+    #[error("direct sparse solve needs about {needed_gib:.2} GiB ({l_nnz} factor non-zeros), but the memory budget is {budget_gib:.2} GiB; {hint}")]
+    MemoryBudget { needed_bytes: u64, budget_bytes: u64, l_nnz: u64, needed_gib: f64, budget_gib: f64, hint: String },
+    #[error("PCG did not converge in {iterations} iteration(s) (last relative residual {residual:.3e}); increase [solver] pcg_max_iterations or [solver] pcg_tolerance")]
+    NotConverged { iterations: u64, residual: f64 },
+    #[error(transparent)] Cancelled(#[from] fema_core::Cancelled),
     #[error("factorization failed: {0}")] Other(String),
 }
 
 // derive: Debug, Clone
-pub struct EigenOptions { pub n_modes: usize, pub shift: f64, pub tolerance: f64, pub max_subspace: Option<usize>, pub seed: u64 }
+pub struct EigenOptions { pub n_modes: usize, pub shift: f64, pub tolerance: f64, pub max_subspace: Option<usize>, pub seed: u64, pub max_memory_mb: Option<u64> }
 // derive: Debug, Clone
 pub struct EigenResult {
     pub eigenvalues: Vec<f64>,               // λ = ω², ascending
@@ -1456,6 +1486,12 @@ pub struct RunOptions {
     pub report: Option<Vec<ReportFormat>>,      // overrides [output] report
     pub config_dir: Option<PathBuf>,            // wave 12 (W12-1): config root DIR; Some loads <DIR>/fema/materials.toml over builtins, None = load_default()
 }
+// RunOptions and StopAfter derive Serialize/Deserialize for the worker protocol.
+// Isolated worker (fema_pipeline::worker): both `fema` and `fema-gui` check
+// FEMA_PIPELINE_WORKER=1 before argument parsing, read a WorkerRequest JSON file
+// named by FEMA_PIPELINE_WORKER_REQUEST, and emit NDJSON WorkerMessage lines on
+// stdout (progress events + final Result). The GUI spawns this worker via
+// systemd-run --user --scope (MemoryMax=/MemorySwapMax=0) when available.
 // derive: Debug, Clone
 pub struct RunOutcome { pub results_dir: PathBuf, pub summary: Option<Summary>, pub quality: Option<MeshQualityReport>, pub stage_times: Vec<(Stage, Duration)>, pub check_mesh: Option<CheckMeshSummary> /* additive wave 14 (M5-18/W14-9): CFD runs populate the parsed checkMesh summary; None for FEM runs */ }
 pub fn run(case_path: &Path, opts: &RunOptions, ctx: &RunContext) -> Result<RunOutcome, PipelineError>;

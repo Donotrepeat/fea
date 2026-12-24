@@ -377,6 +377,10 @@ pressure = 0.0                # Pa (gauge)
 [solver]
 iterations = 1000
 processes = 8
+# method = "auto"          # SPD linear solver: auto | direct | pcg
+# max_memory_mb = 4096     # direct-factor memory cap
+# pcg_tolerance = 1e-8     # PCG tolerance
+# pcg_max_iterations = 5000
 ```
 
 ## 10. Command-line interface
