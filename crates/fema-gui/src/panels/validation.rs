@@ -92,12 +92,23 @@ pub fn run_validation(state: &AppState) -> ValidationReport {
         .as_ref()
         .and_then(|path| path.parent())
         .map(std::path::Path::to_path_buf);
-    let mesh_tags = state.mesh.as_ref().map(|mesh| MeshTags {
-        faces: mesh.face_tags(),
-        volumes: mesh.volume_tags(),
-        edges: mesh.curve_tags(),
-        vertices: mesh.vertex_tags(),
-    });
+    let mesh_tags = state
+        .mesh
+        .as_ref()
+        .map(|mesh| MeshTags {
+            faces: mesh.face_tags(),
+            volumes: mesh.volume_tags(),
+            edges: mesh.curve_tags(),
+            vertices: mesh.vertex_tags(),
+        })
+        .or_else(|| {
+            state.geometry.as_ref().map(|geometry| MeshTags {
+                faces: geometry.faces.iter().map(|face| face.id).collect(),
+                volumes: geometry.volumes.clone(),
+                edges: geometry.edges.iter().map(|edge| edge.id).collect(),
+                vertices: geometry.vertices.iter().map(|(tag, _)| *tag).collect(),
+            })
+        });
     state.case.validate(&ValidationContext {
         library: &state.library,
         case_dir: case_dir.as_deref(),
@@ -307,6 +318,7 @@ fn diagnostic_row(ui: &mut Ui, state: &mut AppState, diagnostic: &Diagnostic) {
                 ));
                 if response.clicked() {
                     state.tree_selection = item;
+                    state.show_validation = false;
                 }
             }
             None => {
@@ -691,6 +703,63 @@ mod tests {
                 .iter()
                 .all(|d| d.path != "groups.good.faces[0]"),
             "diagnostics:\n{report}"
+        );
+    }
+
+    #[test]
+    fn run_validation_uses_geometry_tags_when_only_geometry_is_loaded() {
+        let mut state = AppState::for_tests();
+        let mut case = valid_case();
+        case.groups.insert(
+            "junk".to_owned(),
+            GroupDef {
+                faces: vec![9], // tag 9 is not in the geometry
+                ..GroupDef::default()
+            },
+        );
+        state.case = case;
+        state.mesh = None;
+        state.geometry = Some(std::sync::Arc::new(fema_geometry::GeometryModel {
+            source: std::path::PathBuf::from("box.msh"),
+            bbox: fema_core::Aabb {
+                min: [0.0; 3],
+                max: [1.0; 3],
+            },
+            faces: vec![
+                fema_geometry::GeoFace {
+                    id: 1,
+                    area: 1.0,
+                    positions: Vec::new(),
+                    triangles: Vec::new(),
+                    adjacent_volumes: vec![1],
+                },
+                fema_geometry::GeoFace {
+                    id: 2,
+                    area: 1.0,
+                    positions: Vec::new(),
+                    triangles: Vec::new(),
+                    adjacent_volumes: vec![1],
+                },
+            ],
+            volumes: vec![1],
+            edges: Vec::new(),
+            vertices: Vec::new(),
+        }));
+
+        let report = run_validation(&state);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.path == "groups.junk.faces[0]"),
+            "diagnostics:\n{report}"
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| { d.path != "groups.clamp.faces[0]" && d.path != "groups.tip.faces[0]" }),
+            "known geometry face tags stay clean:\n{report}"
         );
     }
 

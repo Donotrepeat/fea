@@ -490,8 +490,8 @@ pub fn point_in_polygon(point: Vec2, polygon: &[Vec2]) -> bool {
     inside
 }
 
-/// Draws the view cube overlay in `ui`'s top-right corner and returns the
-/// animation a click requested (the app stores and drives it).
+/// Draws the view cube overlay in `viewport_rect`'s top-right corner and
+/// returns the animation a click requested (the app stores and drives it).
 ///
 /// `camera` is the current viewport camera; `anim` is the animation
 /// currently in flight (context only — a new click replaces it). The overlay
@@ -501,8 +501,9 @@ pub fn draw(
     ui: &mut egui::Ui,
     camera: &Camera,
     anim: &mut Option<CameraAnim>,
+    viewport_rect: egui::Rect,
 ) -> Option<CameraAnim> {
-    let area = ui.max_rect();
+    let area = viewport_rect;
     let side = (WIDGET_SIDE_FRACTION * area.width().min(area.height()))
         .clamp(MIN_WIDGET_SIDE, MAX_WIDGET_SIDE);
     if area.width() < side + 2.0 * WIDGET_MARGIN || area.height() < side + 2.0 * WIDGET_MARGIN {

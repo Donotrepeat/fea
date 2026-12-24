@@ -423,7 +423,9 @@ pub fn show_controls(ui: &mut egui::Ui, state: &mut AppState) {
         changed = true;
     }
 
-    if let Some(section) = state.view.section.as_mut() {
+    if let Some(section) = state.view.section.as_mut()
+        && section.enabled
+    {
         ui.add_space(4.0);
         ui.label("Origin (fraction of model bounds)");
         for (axis, label) in ["x", "y", "z"].iter().enumerate() {

@@ -17,7 +17,7 @@ pub use glyphs::{
 pub mod jobs;
 pub use jobs::{
     JobEvent, JobKind, JobOutput, JobResult, JobState, MAX_JOB_RESIDUALS, ResidualHistoryEntry,
-    ResidualPoint, apply_event, poll, start, start_report_image,
+    ResidualPoint, apply_event, poll, start, start_geometry_import, start_report_image,
 };
 
 pub mod panels;
@@ -25,8 +25,9 @@ pub use panels::analysis::{
     add_cfd_section, apply_every_n, default_cfd_spec, default_fluid_properties, expand_every_n,
     inapplicable_entries, panel_diagnostics, report_run_blocker, set_cfd_background_size,
     set_cfd_domain, set_cfd_flow, set_cfd_fluid, set_cfd_fluid_properties, set_cfd_layers,
-    set_cfd_location_in_mesh, set_cfd_surface_level, set_cfd_turbulence, set_modal_fields,
-    set_modal_free_free, set_output_times, set_processes, set_threads, set_transient_fields,
+    set_cfd_location_in_mesh, set_cfd_surface_level, set_cfd_turbulence, set_max_memory_mb,
+    set_modal_fields, set_modal_free_free, set_output_times, set_pcg_max_iterations,
+    set_pcg_tolerance, set_processes, set_solver_method, set_threads, set_transient_fields,
     solve_run_blocker, start_report_job, start_solve_job, switch_analysis_kind,
 };
 pub use panels::bcs_loads::{
@@ -62,7 +63,11 @@ pub use panels::mesh::{
     remove_refine_entry, set_mesh_optimize, set_mesh_size, set_refine_group, set_refine_size,
     set_refine_transition, start_geometry_import_job, start_mesh_job,
 };
-pub use panels::properties::{PanelKind, panel_for_selection};
+pub use panels::properties::{
+    PanelKind, choose_geometry_dialog, choose_geometry_file, geometry_diagnostics, geometry_is_stl,
+    geometry_settings_outdated, panel_for_selection, relativize_path, set_stl_feature_angle,
+    set_stl_scale,
+};
 pub use panels::results::{
     ContourUnsupported, LEGEND_TICKS, MAGNITUDE_COMPONENT, active_contour_colors,
     active_contour_rejection, active_contour_scale, auto_scale_for_state, colormap_label,

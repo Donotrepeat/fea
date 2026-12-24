@@ -3,9 +3,11 @@
 use std::path::PathBuf;
 
 use fema_core::case::ReportFormat;
+use serde::{Deserialize, Serialize};
 
 /// Where [`run`](crate::run) / [`run_loaded`](crate::run_loaded) should stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StopAfter {
     /// Load case + mesh stages; returns the mesh quality report.
     Mesh,
@@ -17,7 +19,7 @@ pub enum StopAfter {
 }
 
 /// Options for a pipeline run (contracts §15).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunOptions {
     /// The stage to stop after ([`StopAfter::All`] by default).
     pub stop_after: StopAfter,

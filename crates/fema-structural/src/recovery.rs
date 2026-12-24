@@ -55,27 +55,12 @@ pub struct NodalStressStrain {
     pub max_von_mises_gauss: (f64, ElemIdx),
 }
 
-/// Per-rayon-fold accumulator: unweighted nodal sums + element counts
-/// (decision D15 averaging), the unaveraged von Mises peak over the
-/// thread's Gauss points, and the first element error seen (if any).
-struct Fold {
-    stress: Vec<Voigt6>,
-    strain: Vec<Voigt6>,
-    counts: Vec<u32>,
+/// Element-level nodal contributions (10 nodes × Voigt6 stress/strain) and
+/// the element's unaveraged von Mises peak.
+struct ElementContribution {
+    stress: [Voigt6; 10],
+    strain: [Voigt6; 10],
     max_vm: (f64, ElemIdx),
-    err: Option<StructuralError>,
-}
-
-impl Fold {
-    fn new(n_nodes: usize) -> Self {
-        Self {
-            stress: vec![[0.0; 6]; n_nodes],
-            strain: vec![[0.0; 6]; n_nodes],
-            counts: vec![0; n_nodes],
-            max_vm: (f64::NEG_INFINITY, 0),
-            err: None,
-        }
-    }
 }
 
 /// Recovers averaged nodal stresses and strains from the displacement field
@@ -109,61 +94,44 @@ pub fn recover_stress_strain(
         )));
     }
 
-    // Per-rayon-fold accumulator — see the module-level `Fold`.
-
-    let fold = (0..mesh.n_tets())
+    // Compute each element's nodal contributions in parallel, then reduce
+    // them into the nodal sums sequentially. Keeping the reduction out of
+    // rayon's `fold` avoids allocating one full nodal accumulator per rayon
+    // split (for large meshes that exploded to many GiB: each accumulator
+    // holds `n_nodes` stress/strain vectors).
+    let contributions: Vec<ElementContribution> = (0..mesh.n_tets())
         .into_par_iter()
-        .fold(
-            || Fold::new(n_nodes),
-            |mut fold, e| {
-                if fold.err.is_none() {
-                    fold.err = recover_element(input, table, displacement, e, &mut fold).err();
-                }
-                fold
-            },
-        )
-        .reduce(
-            || Fold::new(n_nodes),
-            |mut a, b| {
-                for (((stress, stress_b), strain), strain_b) in a
-                    .stress
-                    .iter_mut()
-                    .zip(&b.stress)
-                    .zip(a.strain.iter_mut())
-                    .zip(&b.strain)
-                {
-                    for (s, &v) in stress.iter_mut().zip(stress_b) {
-                        *s += v;
-                    }
-                    for (s, &v) in strain.iter_mut().zip(strain_b) {
-                        *s += v;
-                    }
-                }
-                for (count, count_b) in a.counts.iter_mut().zip(&b.counts) {
-                    *count += count_b;
-                }
-                a.max_vm = max_von_mises_pair(a.max_vm, b.max_vm);
-                if a.err.is_none() {
-                    a.err = b.err;
-                }
-                a
-            },
-        );
+        .map(|e| recover_element(input, table, displacement, e))
+        .collect::<Result<Vec<_>, _>>()?;
 
-    if let Some(err) = fold.err {
-        return Err(err);
+    let mut stress_sums = vec![[0.0; 6]; n_nodes];
+    let mut strain_sums = vec![[0.0; 6]; n_nodes];
+    let mut counts = vec![0u32; n_nodes];
+    let mut max_vm = (f64::NEG_INFINITY, 0);
+    for (e, contribution) in contributions.iter().enumerate() {
+        max_vm = max_von_mises_pair(max_vm, contribution.max_vm);
+        for (i, &node) in mesh.tets[e].iter().enumerate() {
+            let n = node as usize;
+            counts[n] += 1;
+            for (s, &v) in stress_sums[n].iter_mut().zip(&contribution.stress[i]) {
+                *s += v;
+            }
+            for (s, &v) in strain_sums[n].iter_mut().zip(&contribution.strain[i]) {
+                *s += v;
+            }
+        }
     }
 
     // Unweighted mean over the elements sharing each node (decision D15);
     // nodes of no tetrahedron get zeros.
-    let stress = averaged(fold.stress, &fold.counts);
-    let strain = averaged(fold.strain, &fold.counts);
+    let stress = averaged(stress_sums, &counts);
+    let strain = averaged(strain_sums, &counts);
     // A mesh without tets has no Gauss points: report a zero peak rather
     // than the −∞ accumulator seed.
-    let max_vm = if fold.max_vm.0 == f64::NEG_INFINITY {
+    let max_vm = if max_vm.0 == f64::NEG_INFINITY {
         (0.0, 0)
     } else {
-        fold.max_vm
+        max_vm
     };
 
     Ok(NodalStressStrain {
@@ -192,8 +160,7 @@ fn recover_element(
     table: &ElasticityTable,
     displacement: &[Vec3],
     e: usize,
-    fold: &mut Fold,
-) -> Result<(), StructuralError> {
+) -> Result<ElementContribution, StructuralError> {
     let mesh = input.mesh;
     let conn = &mesh.tets[e];
 
@@ -259,20 +226,11 @@ fn recover_element(
         }
     }
 
-    // Unweighted accumulation into the nodal sums (decision D15).
-    for (i, &node) in conn.iter().enumerate() {
-        let n = node as usize;
-        fold.counts[n] += 1;
-        for (s, &v) in fold.stress[n].iter_mut().zip(&stress_node[i]) {
-            *s += v;
-        }
-        for (s, &v) in fold.strain[n].iter_mut().zip(&strain_node[i]) {
-            *s += v;
-        }
-    }
-
-    fold.max_vm = max_von_mises_pair(fold.max_vm, (elem_max_vm, e as u32));
-    Ok(())
+    Ok(ElementContribution {
+        stress: stress_node,
+        strain: strain_node,
+        max_vm: (elem_max_vm, e as u32),
+    })
 }
 
 /// Deterministic max of two `(von Mises, element)` pairs: the larger value

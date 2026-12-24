@@ -9,9 +9,10 @@
 //!    `D`) into the pattern in parallel, atomically, with cancellation; the
 //!    reduced load vector is added to the assembled right-hand side (which
 //!    already contains the lifting of non-zero prescribed values).
-//! 2. **Solve** (reported as `Stage::Solve`): sparse Cholesky
-//!    ([`SparseFactor::factorize`] with [`FactorKind::Spd`]) followed by an
-//!    in-place triangular solve.
+//! 2. **Solve** (reported as `Stage::Solve`): [`solve_spd_system`] selects
+//!    direct sparse Cholesky when its estimated fill fits the memory budget,
+//!    otherwise Jacobi-preconditioned CG (`[solver] method = "auto"`), and
+//!    produces the equation-space solution.
 //! 3. **Expand**: [`DofMap::expand`] maps the equation-space solution back
 //!    to the physical/virtual DOFs and the per-node displacement vectors
 //!    are split out.
@@ -22,17 +23,20 @@
 //! structural stiffness matrix is positive definite exactly when the
 //! supports remove all six rigid-body modes.
 //!
-//! Per decision D14 the equation count is logged at `info`, and a direct
-//! solve with more than 1.5·10⁶ equations warns (via `tracing::warn!` and
-//! [`RunContext::log`]) that sparse Cholesky may become memory-hungry.
+//! Per decision D14 the equation count is logged at `info`, and more than
+//! 1.5·10⁶ equations warns (via `tracing::warn!` and [`RunContext::log`])
+//! that sparse Cholesky fill-in can be large; the actual choice is guarded by
+//! the symbolic memory estimate and `[solver] method` / `max_memory_mb`.
 
 use std::time::Instant;
 
 use fema_core::fem_input::FemInput;
 use fema_core::ids::Vec3;
-use fema_core::progress::{LogLevel, RunContext, Stage};
+use fema_core::progress::{LogLevel, ProgressEvent, RunContext, Stage};
 use fema_fem::error::FemError;
-use fema_fem::solver::{FactorKind, SolverError, SparseFactor};
+use fema_fem::solver::{
+    LinearMethod, SolverError, SpdSolveOptions, plan_spd_solve, solve_spd_with_plan,
+};
 use fema_fem::{ElementBuffer, assemble, gather};
 use fema_post::summary::{RemotePointResult, SolveStats};
 use tracing::{info, warn};
@@ -103,36 +107,98 @@ pub fn solve_static(
 
     // ---- Assemble: model + loads + K (parallel, cancellable).
     let assemble_start = Instant::now();
-    let (model, matrix, mut rhs) =
-        ctx.stage(Stage::Assemble, || -> Result<_, StructuralError> {
-            let model = build_model(input, true)?;
-            log_system_size(input, &model, ctx);
+    let (model, matrix, rhs) = ctx.stage(Stage::Assemble, || -> Result<_, StructuralError> {
+        let model = build_model(input, true)?;
+        log_system_size(input, &model, ctx);
 
-            let load = load_vector(input, &model)?;
-            let load_eq = model.dofmap.reduce_vector(&load);
+        let load = load_vector(input, &model)?;
+        let load_eq = model.dofmap.reduce_vector(&load);
 
-            let system = assemble_stiffness(input, &model, &ctx.cancel)?;
-            // The assembled rhs already carries the lifting of prescribed
-            // values (all zero here); add the reduced nodal loads.
-            let mut rhs = system.rhs;
-            for (slot, &load) in rhs.iter_mut().zip(&load_eq) {
-                *slot += load;
-            }
-            Ok((model, system.matrix, rhs))
-        })?;
+        let system = assemble_stiffness(input, &model, &ctx.cancel)?;
+        // The assembled rhs already carries the lifting of prescribed
+        // values (all zero here); add the reduced nodal loads.
+        let mut rhs = system.rhs;
+        for (slot, &load) in rhs.iter_mut().zip(&load_eq) {
+            *slot += load;
+        }
+        Ok((model, system.matrix, rhs))
+    })?;
     stats.assemble_s = assemble_start.elapsed().as_secs_f64();
 
-    // ---- Solve: sparse Cholesky + triangular solve.
+    // ---- Solve: direct sparse Cholesky or iterative PCG (auto-selected
+    // from the `[solver]` memory budget).
+    let solve_opts = SpdSolveOptions::from_solver_spec(&input.case.solver);
     let x = ctx.stage(Stage::Solve, || -> Result<Vec<f64>, StructuralError> {
-        let factor_start = Instant::now();
-        let factor =
-            SparseFactor::factorize(&matrix, FactorKind::Spd).map_err(not_positive_definite)?;
-        stats.factor_s = factor_start.elapsed().as_secs_f64();
-
-        let triangular_start = Instant::now();
-        factor.solve_in_place(&mut rhs);
-        stats.solve_s = triangular_start.elapsed().as_secs_f64();
-        Ok(rhs)
+        let solve_start = Instant::now();
+        let plan = plan_spd_solve(&matrix, &solve_opts).map_err(not_positive_definite)?;
+        ctx.log(
+            LogLevel::Info,
+            "solve",
+            format!(
+                "linear solver selected: {} (direct estimate {:.2} GiB from {} \
+                 factor non-zeros, budget {})",
+                plan.method.label(),
+                plan.factor_estimate.estimated_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                plan.factor_estimate.l_nnz,
+                plan.budget.map_or_else(
+                    || "auto".to_owned(),
+                    |b| format!(
+                        "{:.2} GiB",
+                        b.limit_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    )
+                )
+            ),
+        );
+        let outcome = solve_spd_with_plan(
+            &matrix,
+            rhs,
+            &solve_opts,
+            plan,
+            &ctx.cancel,
+            &mut |iteration, residual| {
+                // Throttle progress events to every 10 iterations so very
+                // long runs do not flood the event channels.
+                if iteration == 1 || iteration % 10 == 0 {
+                    ctx.progress.event(ProgressEvent::Residuals {
+                        iteration,
+                        time: None,
+                        values: vec![("residual".to_owned(), residual)],
+                    });
+                }
+            },
+        )
+        .map_err(not_positive_definite)?;
+        let elapsed = solve_start.elapsed().as_secs_f64();
+        if outcome.method_used == LinearMethod::Direct {
+            stats.factor_s = elapsed;
+        } else {
+            stats.solve_s = elapsed;
+        }
+        let detail = match (&outcome.pcg_stats, outcome.method_used) {
+            (Some(pcg), _) => format!(
+                "linear solver: {} (direct estimate {:.2} GiB, budget {}), \
+                 {} iteration(s), relative residual {:.3e}",
+                outcome.method_used.label(),
+                outcome.factor_estimate.estimated_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                outcome.budget.map_or_else(
+                    || "auto".to_owned(),
+                    |b| format!(
+                        "{:.2} GiB",
+                        b.limit_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    )
+                ),
+                pcg.iterations,
+                pcg.residual
+            ),
+            (None, _) => format!(
+                "linear solver: {} (nnz(L) = {}, estimated {:.2} GiB)",
+                outcome.method_used.label(),
+                outcome.factor_estimate.l_nnz,
+                outcome.factor_estimate.estimated_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
+        };
+        ctx.log(LogLevel::Info, "solve", detail);
+        Ok(outcome.solution)
     })?;
 
     // ---- Expand: equation space → physical/virtual DOFs → per-node.
@@ -192,8 +258,9 @@ fn log_system_size(input: &FemInput, model: &StructuralModel, ctx: &RunContext) 
     );
     if n_eq > MEMORY_WARN_EQ {
         let message = format!(
-            "direct sparse solve with {n_eq} equations ({nnz} non-zeros): \
-             sparse Cholesky fill-in may use a lot of memory"
+            "large system with {n_eq} equations ({nnz} non-zeros): sparse \
+             Cholesky fill-in can be very large; [solver] method = \"auto\" \
+             selects PCG when the estimated factor exceeds the memory budget"
         );
         warn!(n_eq, nnz, "{message}");
         ctx.log(LogLevel::Warn, "fema", message);
@@ -264,6 +331,7 @@ fn not_positive_definite(err: SolverError) -> StructuralError {
         SolverError::NotPositiveDefinite => {
             StructuralError::Unconstrained(RIGID_BODY_HINT.to_owned())
         }
+        SolverError::Cancelled(cancelled) => StructuralError::Cancelled(cancelled),
         other => other.into(),
     }
 }

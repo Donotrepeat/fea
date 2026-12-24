@@ -20,7 +20,7 @@ pub use cfd::{
 pub use schema::{
     AnalysisKind, BcSpec, Case, CaseMeta, Coupling, Dof, GeometrySpec, LoadSpec, LoadedCase,
     MaterialAssignment, MeshSpec, ModalSpec, OutputSpec, Physics, ProbeSpec, RefineSpec,
-    ReportFormat, SolverSpec, TimeScheme, TimeSpec,
+    ReportFormat, SolverMethod, SolverSpec, TimeScheme, TimeSpec,
 };
 
 pub use validate::{Diagnostic, MeshTags, Severity, ValidationContext, ValidationReport};

@@ -347,3 +347,31 @@ fn cfd_spec_parses_dotted_tables() {
     assert!(cfd.reference.is_none());
     assert!(cfd.location_in_mesh.is_none());
 }
+
+#[test]
+fn solver_method_and_pcg_keys_parse() {
+    let text = r#"
+[case]
+name = "c"
+analysis = "structural.static"
+[geometry]
+file = "part.step"
+[mesh]
+size = 1.0
+[solver]
+method = "pcg"
+max_memory_mb = 2048
+pcg_tolerance = 1e-9
+pcg_max_iterations = 250
+"#;
+    let case = fema_core::case::Case::from_toml_str(text).expect("parse case");
+    assert_eq!(case.solver.method, Some(fema_core::case::SolverMethod::Pcg));
+    assert_eq!(case.solver.max_memory_mb, Some(2048));
+    assert_eq!(case.solver.pcg_tolerance, Some(1e-9));
+    assert_eq!(case.solver.pcg_max_iterations, Some(250));
+    let written = case.to_toml_string().expect("serialize");
+    assert!(written.contains("method = \"pcg\""), "{written}");
+    assert!(written.contains("max_memory_mb = 2048"), "{written}");
+    let reparsed = fema_core::case::Case::from_toml_str(&written).expect("reparse");
+    assert_eq!(reparsed, case);
+}

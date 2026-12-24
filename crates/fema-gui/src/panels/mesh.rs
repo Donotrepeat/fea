@@ -17,6 +17,8 @@
 //! shows live inline warnings whenever a refine size is not smaller than the
 //! global size (the validation pass M4-24 gates the run/save as well).
 
+use std::path::Path;
+
 use egui::Ui;
 
 use fema_core::case::{MeshSpec, RefineSpec};
@@ -246,19 +248,32 @@ pub fn mesh_quality_summary(quality: &MeshQualityReport) -> String {
 }
 
 /// Why the "Import geometry" action is unavailable, or `None` when ready.
+///
+/// Importing uses a snapshot of the in-memory `[geometry]` spec, so a saved
+/// case is not required. It blocks only while another job runs, when the
+/// configured file does not exist, or when gmsh is needed but unavailable.
 #[must_use]
 pub fn geometry_import_blocker(state: &AppState) -> Option<String> {
     if state.jobs.is_busy() {
         return Some("A background job is already running — wait or cancel it first.".to_owned());
     }
-    if state.case_path.is_none() {
-        return Some("Save the case to a file before importing geometry.".to_owned());
+    let resolved = state.resolve_geometry_path();
+    if !resolved.is_file() {
+        return Some(format!(
+            "Choose a geometry file first — '{}' does not exist.",
+            state.case.geometry.file.display()
+        ));
     }
-    if state.dirty {
-        return Some(
-            "Save the case before importing geometry — the job reads the saved case file."
-                .to_owned(),
-        );
+    match fema_geometry::GeometryKind::from_path(&state.case.geometry.file) {
+        Ok(fema_geometry::GeometryKind::Msh) => {}
+        Ok(_) => {
+            if let Err(err) = state.tools.require(fema_core::tools::Tool::Gmsh) {
+                return Some(format!(
+                    "Gmsh is required to import STEP/STL geometry: {err}"
+                ));
+            }
+        }
+        Err(err) => return Some(err.to_string()),
     }
     None
 }
@@ -286,23 +301,37 @@ pub fn mesh_run_blocker(state: &AppState) -> Option<String> {
     None
 }
 
-/// Starts the geometry-import job for the current case.
+/// Starts the geometry-import job for the current `[geometry]` settings.
+///
+/// Uses a spec snapshot instead of re-reading a saved case file: unsaved
+/// documents are allowed, with a temporary work directory owned by the worker.
 ///
 /// # Errors
-/// The blocker message when no saved case path exists or a job is running.
+/// The blocker message when the action is unavailable, or the job-start
+/// refusal when the worker cannot be spawned.
 pub fn start_geometry_import_job(state: &mut AppState) -> Result<(), String> {
     if let Some(blocker) = geometry_import_blocker(state) {
         return Err(blocker);
     }
-    let Some(path) = state.case_path.clone() else {
-        return Err("Save the case to a file before importing geometry.".to_owned());
-    };
-    jobs::start(
-        JobKind::ImportGeometry,
-        &path,
-        &RunOptions::default(),
-        state,
-    )
+    let spec = state.case.geometry.clone();
+    let base_dir = state
+        .case_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
+    let work_dir = state
+        .case_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|dir| {
+            dir.join(format!("{}.results", state.case.case.name))
+                .join("geometry")
+        });
+    state.geometry_import_error = None;
+    jobs::start_geometry_import(spec, base_dir, work_dir, state)
 }
 
 /// Starts the pipeline mesh job (`StopAfter::Mesh` is forced by
@@ -350,6 +379,31 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     ui.add_space(6.0);
     ui.separator();
     run_section(ui, state);
+
+    let diagnostics: Vec<_> = state
+        .validation
+        .as_ref()
+        .map(|report| {
+            report
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.path == "mesh" || diagnostic.path.starts_with("mesh.")
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if !diagnostics.is_empty() {
+        ui.add_space(4.0);
+        for diagnostic in &diagnostics {
+            crate::panels::common::diagnostic_line(
+                ui,
+                diagnostic.severity,
+                &format!("{}: {}", diagnostic.path, diagnostic.message),
+            );
+        }
+    }
 }
 
 /// Global size, order (fixed 2), optimize toggle and refine list.
@@ -420,6 +474,8 @@ fn settings_form(ui: &mut Ui, state: &mut AppState) {
         let mut remove = false;
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt(("fema_mesh_refine_group", index))
+                .width(160.0)
+                .truncate()
                 .selected_text(if current_group.is_empty() {
                     "—".to_owned()
                 } else {
@@ -497,18 +553,24 @@ fn run_section(ui: &mut Ui, state: &mut AppState) {
         let response = if let Some(blocker) = &blocker {
             response.on_disabled_hover_text(blocker.clone())
         } else {
-            response.on_hover_text("Run the geometry import job (M4-16).")
+            response.on_hover_text("Import the geometry file as a background job.")
         };
         if response.clicked()
             && let Err(err) = start_geometry_import_job(state)
         {
             state.push_log(fema_core::progress::LogLevel::Warn, "mesh", err);
         }
+        if ui.button("Choose geometry…").clicked() {
+            crate::panels::properties::choose_geometry_dialog(state);
+        }
         ui.label(
             egui::RichText::new("Mesh generation needs geometry loaded first.")
                 .weak()
                 .small(),
         );
+        if let Some(blocker) = blocker {
+            ui.label(egui::RichText::new(blocker).weak().small());
+        }
     } else {
         let blocker = mesh_run_blocker(state);
         let enabled = blocker.is_none();
@@ -732,29 +794,55 @@ mod tests {
     }
 
     #[test]
-    fn mesh_blockers_distinguish_geometry_and_saved_case() {
+    fn geometry_import_blocker_checks_file_and_gmsh_not_saved_case() {
         let mut state = fixture_state();
-        assert!(geometry_import_blocker(&state).is_some());
+        // Fresh untitled document points at a non-existent file.
+        assert!(
+            geometry_import_blocker(&state)
+                .expect("missing geometry blocked")
+                .contains("geometry file")
+        );
         assert!(
             mesh_run_blocker(&state)
-                .expect("blocked")
+                .expect("mesh blocked")
                 .contains("geometry")
         );
 
-        state.case_path = Some(std::path::PathBuf::from("/tmp/case.toml"));
-        state.dirty = false;
-        assert!(geometry_import_blocker(&state).is_none(), "ready to import");
-        assert!(
-            mesh_run_blocker(&state)
-                .expect("still blocked")
-                .contains("geometry")
-        );
+        // An existing .msh needs neither gmsh nor a saved/dirty-free case.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let msh = dir.path().join("box.msh");
+        std::fs::write(&msh, b"fixture").expect("write msh fixture");
+        state.case.geometry.file = msh.clone();
         state.dirty = true;
         assert!(
-            geometry_import_blocker(&state)
-                .expect("dirty blocked")
-                .contains("Save")
+            geometry_import_blocker(&state).is_none(),
+            "unsaved .msh import must be allowed without gmsh"
         );
+        assert!(
+            mesh_run_blocker(&state)
+                .expect("still blocked without loaded geometry")
+                .contains("geometry")
+        );
+
+        // STEP needs gmsh (for_tests has no tools configured).
+        let step = dir.path().join("part.step");
+        std::fs::write(&step, b"fixture").expect("write step fixture");
+        state.case.geometry.file = step;
+        assert!(
+            geometry_import_blocker(&state)
+                .expect("missing gmsh blocked")
+                .contains("Gmsh")
+        );
+
+        // Any running job blocks starting another.
+        state.case.geometry.file = msh;
+        state.jobs.kind = Some(crate::jobs::JobKind::Mesh);
+        assert!(
+            geometry_import_blocker(&state)
+                .expect("busy blocked")
+                .contains("already running")
+        );
+        state.jobs.kind = None;
     }
 
     #[test]

@@ -122,7 +122,10 @@ use fema_fem::dofmap::DofMap;
 use fema_fem::error::FemError;
 use fema_fem::geometry::gather;
 use fema_fem::pattern::{SpMat, SparsityPattern};
-use fema_fem::solver::{FactorKind, SolverError, SparseFactor};
+use fema_fem::solver::{
+    FactorKind, LinearMethod, PcgOptions, SolverError, SparseFactor, SpdSolveOptions, pcg_solve,
+    plan_spd_solve, solve_spd_system,
+};
 use fema_post::locate::{PointLocator, ProbeLocation};
 use fema_post::summary::SolveStats;
 use nalgebra::SMatrix;
@@ -667,12 +670,26 @@ impl Prepared<'_> {
 /// start state) makes every step one sparse matvec plus one
 /// back-substitution — no per-step element re-integration.
 struct LinearStep {
-    /// Factorization of the time-step matrix `A = C/Δt + θ·(K + K_c)`.
-    factor: SparseFactor,
+    /// Direct factorization or PCG operator for the time-step matrix
+    /// `A = C/Δt + θ·(K + K_c)`.
+    solver: LinearStepSolver,
     /// Equation-space conduction + convection matrix `K + K_c`.
     k_eq: SpMat,
     /// Constant part of the reduced right-hand side: `g_eq − lift`.
     b: Vec<f64>,
+}
+
+/// Reusable linear solver for the constant transient time-step matrix.
+enum LinearStepSolver {
+    /// Direct Cholesky factor (back-substitution per step).
+    Direct(SparseFactor),
+    /// Iterative PCG applied to the matrix at every step.
+    Pcg {
+        /// Time-step matrix `A`.
+        matrix: SpMat,
+        /// PCG options from `[solver]`.
+        options: PcgOptions,
+    },
 }
 
 /// Applies an equation-space update to the nodal state: `t += expand(ΔT_eq)`
@@ -705,6 +722,7 @@ fn apply_update(dofmap: &DofMap, dt_eq: &[f64], t: &mut [f64]) -> f64 {
 /// NaN-poisoned capacity/conductance or a broken materials table instead.
 fn step_factor_error(err: SolverError) -> ThermalError {
     match err {
+        SolverError::Cancelled(cancelled) => ThermalError::Cancelled(cancelled),
         SolverError::NotPositiveDefinite => ThermalError::Solver(SolverError::Other(
             "the time-step matrix C/Δt + θ·K is not positive definite (the \
              capacity matrix is probably poisoned by a non-finite temperature \
@@ -827,26 +845,43 @@ pub fn solve_transient(
         ..SolveStats::default()
     };
 
+    let solve_opts = SpdSolveOptions::from_solver_spec(&input.case.solver);
+
     // ---- Linear fast path: assemble C/Δt + θ·K ONCE and factorize ONCE
     // for the whole run (task M3-07's big win). The constant conduction +
     // convection matrix is assembled in the same one-time pass: every
-    // per-step residual below is a sparse matvec with it.
-    let cached: Option<(SparseFactor, SpMat)> = if !has_radiation && n_eq > 0 {
+    // per-step residual below is a sparse matvec with it. In PCG mode the
+    // matrix is kept and solved iteratively at every step instead.
+    let cached: Option<(LinearStepSolver, SpMat)> = if !has_radiation && n_eq > 0 {
         let start = Instant::now();
-        let (factor, k_eq) = ctx.stage(
+        let (solver, k_eq) = ctx.stage(
             Stage::Assemble,
-            || -> Result<(SparseFactor, SpMat), ThermalError> {
+            || -> Result<(LinearStepSolver, SpMat), ThermalError> {
                 let matrix = linear_prepared.step_matrix(&t_cur, &ctx.cancel)?;
                 let k_eq = linear_prepared.conduction_matrix(&ctx.cancel)?;
                 stats_tick(&mut stats, "assemble", start.elapsed());
-                let factor_start = Instant::now();
-                let factor =
-                    SparseFactor::factorize(&matrix, FactorKind::Spd).map_err(step_factor_error)?;
-                stats_tick(&mut stats, "factor", factor_start.elapsed());
-                Ok((factor, k_eq))
+                let plan = plan_spd_solve(&matrix, &solve_opts).map_err(step_factor_error)?;
+                let solver_start = Instant::now();
+                let solver = match plan.method {
+                    LinearMethod::Direct => LinearStepSolver::Direct(
+                        SparseFactor::factorize(&matrix, FactorKind::Spd)
+                            .map_err(step_factor_error)?,
+                    ),
+                    LinearMethod::Pcg => LinearStepSolver::Pcg {
+                        matrix,
+                        options: solve_opts.pcg,
+                    },
+                };
+                match solver {
+                    LinearStepSolver::Direct(_) => {
+                        stats_tick(&mut stats, "factor", solver_start.elapsed())
+                    }
+                    LinearStepSolver::Pcg { .. } => {}
+                }
+                Ok((solver, k_eq))
             },
         )?;
-        Some((factor, k_eq))
+        Some((solver, k_eq))
     } else {
         None
     };
@@ -884,14 +919,14 @@ pub fn solve_transient(
     // `b = K_eq·T₀_free − r₀` (one element pass that also validates every
     // element — a negative Jacobian surfaces here, not per step).
     let linear: Option<LinearStep> = match cached {
-        Some((factor, k_eq)) => {
+        Some((solver, k_eq)) => {
             let r0 = linear_prepared.residual(&t_cur, &ctx.cancel)?;
             let r0 = dofmap.reduce_vector(&r0);
             let t0_free = dofmap.reduce_vector(&t_cur);
             let mut k_t0 = vec![0.0_f64; n_eq];
             spmv(&k_eq, &t0_free, &mut k_t0);
             let b: Vec<f64> = k_t0.iter().zip(&r0).map(|(&kt, &r)| kt - r).collect();
-            Some(LinearStep { factor, k_eq, b })
+            Some(LinearStep { solver, k_eq, b })
         }
         None => None,
     };
@@ -919,7 +954,15 @@ pub fn solve_transient(
                 let mut kt = vec![0.0_f64; n_eq];
                 spmv(&lin.k_eq, &t_free, &mut kt);
                 let mut rhs: Vec<f64> = lin.b.iter().zip(&kt).map(|(&b, &kt)| b - kt).collect();
-                lin.factor.solve_in_place(&mut rhs);
+                match &lin.solver {
+                    LinearStepSolver::Direct(factor) => factor.solve_in_place(&mut rhs),
+                    LinearStepSolver::Pcg { matrix, options } => {
+                        let (solution, _) =
+                            pcg_solve(matrix, &rhs, options, &ctx.cancel, &mut |_, _| {})
+                                .map_err(step_factor_error)?;
+                        rhs = solution;
+                    }
+                }
                 stats_tick(&mut stats, "solve", solve_start.elapsed());
                 apply_update(dofmap, &rhs, &mut t_cur);
             } else {
@@ -955,16 +998,18 @@ pub fn solve_transient(
                     let matrix_start = Instant::now();
                     let matrix = nonlinear_prepared.step_matrix(&t_cur, &ctx.cancel)?;
                     stats_tick(&mut stats, "assemble", matrix_start.elapsed());
-                    let factor_start = Instant::now();
-                    let factor = SparseFactor::factorize(&matrix, FactorKind::Spd)
-                        .map_err(step_factor_error)?;
-                    stats_tick(&mut stats, "factor", factor_start.elapsed());
-
                     let solve_start = Instant::now();
-                    factor.solve_in_place(&mut rhs);
-                    stats_tick(&mut stats, "solve", solve_start.elapsed());
+                    let outcome =
+                        solve_spd_system(&matrix, rhs, &solve_opts, &ctx.cancel, &mut |_, _| {})
+                            .map_err(step_factor_error)?;
+                    match outcome.method_used {
+                        LinearMethod::Direct => {
+                            stats_tick(&mut stats, "factor", solve_start.elapsed())
+                        }
+                        LinearMethod::Pcg => stats_tick(&mut stats, "solve", solve_start.elapsed()),
+                    }
 
-                    let delta = apply_update(dofmap, &rhs, &mut t_cur);
+                    let delta = apply_update(dofmap, &outcome.solution, &mut t_cur);
 
                     ctx.progress.event(ProgressEvent::Residuals {
                         iteration: total_rounds,
@@ -1279,6 +1324,53 @@ mod tests {
     /// the bound covers the BE time-discretization lag `exp(3·Δt/(2τ)) ≈
     /// 0.75 %` with Δt = τ/200 plus the O(Bi) spatial non-uniformity of
     /// ~0.1 %).
+    #[test]
+    fn pcg_transient_linear_fast_path_matches_direct() {
+        let make = || {
+            transient_input(
+                BoxMeshSpec {
+                    min: [0.0, 0.0, 0.0],
+                    max: [0.1, 0.2, 0.2],
+                    divisions: [2, 2, 2],
+                },
+                &[
+                    ("hot", face_group(&[face::XMIN])),
+                    ("cold", face_group(&[face::XMAX])),
+                ],
+                vec![
+                    BcSpec::Temperature {
+                        group: "hot".to_owned(),
+                        value: 400.0,
+                    },
+                    BcSpec::Temperature {
+                        group: "cold".to_owned(),
+                        value: 300.0,
+                    },
+                ],
+                Vec::new(),
+                time_spec(0.5, 0.1),
+                50.0,
+                7850.0,
+                450.0,
+            )
+        };
+        let ctx = RunContext::new_silent();
+        let direct_input = make();
+        let (_, direct) = solve_transient(&direct_input, &ctx).expect("direct transient");
+        let base = make();
+        let mut case = (*base.case).clone();
+        case.solver.method = Some(fema_core::case::SolverMethod::Pcg);
+        case.solver.pcg_tolerance = Some(1.0e-12);
+        case.solver.pcg_max_iterations = Some(5000);
+        let case: &'static fema_core::case::Case = Box::leak(Box::new(case));
+        let pcg_input = FemInput::new(case, base.mesh, base.groups, base.materials);
+        let (_, pcg) = solve_transient(&pcg_input, &ctx).expect("PCG transient");
+        assert_eq!(pcg.snapshot_times, direct.snapshot_times);
+        for (a, b) in pcg.final_temperature.iter().zip(&direct.final_temperature) {
+            assert_abs_diff_eq!(a, b, epsilon = 1.0e-5);
+        }
+    }
+
     #[test]
     fn lumped_cooling_matches_analytic_exponential() {
         const H: f64 = 10.0; // W/(m²·K)

@@ -71,7 +71,7 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::pattern::SpMat;
-use crate::solver::{FactorKind, SolverError, SparseFactor};
+use crate::solver::{FactorKind, MemoryInfo, SolverError, SparseFactor, solve_memory_budget};
 
 /// Relative residual tolerance used when [`EigenOptions::tolerance`] is zero
 /// (contracts §9.5).
@@ -110,6 +110,9 @@ pub struct EigenOptions {
     /// seeds shift the start vector; results are otherwise identical up to
     /// roundoff.
     pub seed: u64,
+    /// Explicit direct-factor memory cap [MiB] (`[solver] max_memory_mb`);
+    /// `None` uses the automatic available-memory budget.
+    pub max_memory_mb: Option<u64>,
 }
 
 /// Converged eigenpairs of the generalized problem (contracts §9.5).
@@ -252,35 +255,46 @@ pub fn shift_invert_lanczos(
     // triangular solve. Cholesky for SPD, retry σ×100 on non-positive
     // pivots, then LU for the indefinite case (contracts §9.5).
     let s0 = shifted(k, m, opts.shift)?;
-    let (factor, shift_eff) = match SparseFactor::factorize(&s0, FactorKind::Spd) {
-        Ok(f) => (f, opts.shift),
-        Err(SolverError::NotPositiveDefinite) => {
-            // The σ×100 retry is only useful for σ < 0: for σ ≥ 0 the
-            // Cholesky failure means σ ≥ λ_min(K, M), so 100σ ≥ σ ≥ λ_min
-            // cannot succeed — it would only waste another sparse build +
-            // factorization before falling back to LU.
-            let sigma_retry = if opts.shift < 0.0 {
-                debug!("K − σM is not SPD; retrying Cholesky with σ×100, then LU");
-                let sigma_retry = opts.shift * 100.0;
-                if sigma_retry.is_finite() && sigma_retry != opts.shift {
-                    SparseFactor::factorize(&shifted(k, m, sigma_retry)?, FactorKind::Spd).ok()
+    let mem_info = MemoryInfo::read();
+    let budget = solve_memory_budget(opts.max_memory_mb, mem_info.as_ref());
+    let (factor, shift_eff) =
+        match SparseFactor::factorize_checked(&s0, FactorKind::Spd, budget.as_ref()) {
+            Ok(f) => (f, opts.shift),
+            Err(SolverError::NotPositiveDefinite) => {
+                // The σ×100 retry is only useful for σ < 0: for σ ≥ 0 the
+                // Cholesky failure means σ ≥ λ_min(K, M), so 100σ ≥ σ ≥ λ_min
+                // cannot succeed — it would only waste another sparse build +
+                // factorization before falling back to LU.
+                let sigma_retry = if opts.shift < 0.0 {
+                    debug!("K − σM is not SPD; retrying Cholesky with σ×100, then LU");
+                    let sigma_retry = opts.shift * 100.0;
+                    if sigma_retry.is_finite() && sigma_retry != opts.shift {
+                        match SparseFactor::factorize_checked(
+                            &shifted(k, m, sigma_retry)?,
+                            FactorKind::Spd,
+                            budget.as_ref(),
+                        ) {
+                            Ok(f) => Some(f),
+                            Err(SolverError::NotPositiveDefinite) => None,
+                            Err(err) => return Err(err.into()),
+                        }
+                    } else {
+                        None
+                    }
                 } else {
+                    debug!("K − σM is not SPD and σ >= 0 (σ >= λ_min); falling back to LU");
                     None
+                };
+                match sigma_retry {
+                    Some(f) => (f, opts.shift * 100.0),
+                    None => (
+                        SparseFactor::factorize(&s0, FactorKind::General)?,
+                        opts.shift,
+                    ),
                 }
-            } else {
-                debug!("K − σM is not SPD and σ >= 0 (σ >= λ_min); falling back to LU");
-                None
-            };
-            match sigma_retry {
-                Some(f) => (f, opts.shift * 100.0),
-                None => (
-                    SparseFactor::factorize(&s0, FactorKind::General)?,
-                    opts.shift,
-                ),
             }
-        }
-        Err(e) => return Err(e.into()),
-    };
+            Err(e) => return Err(e.into()),
+        };
     debug!(
         n,
         n_modes,
@@ -733,6 +747,7 @@ mod tests {
             tolerance,
             max_subspace,
             seed: 42,
+            max_memory_mb: None,
         }
     }
 

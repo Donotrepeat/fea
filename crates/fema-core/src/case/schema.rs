@@ -685,6 +685,21 @@ pub struct ProbeSpec {
     pub point: Vec3,
 }
 
+/// Which linear-solver strategy to use for SPD FEM systems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SolverMethod {
+    /// Direct sparse Cholesky when its memory estimate fits the budget,
+    /// otherwise the iterative PCG fallback.
+    #[default]
+    Auto,
+    /// Direct sparse Cholesky only; refuse with a clear error when the
+    /// estimated factor memory exceeds the budget.
+    Direct,
+    /// Preconditioned conjugate gradient (Jacobi-preconditioned PCG).
+    Pcg,
+}
+
 /// `[solver]` table: solver tuning knobs; all keys optional.
 ///
 /// Listed defaults are applied when the key is absent.
@@ -703,6 +718,14 @@ pub struct SolverSpec {
     pub processes: Option<u32>,
     /// CFD residualControl (default 1e-5).
     pub residual_tolerance: Option<f64>,
+    /// SPD linear solver choice (None = auto).
+    pub method: Option<SolverMethod>,
+    /// Upper bound for solver working memory in MiB (None = automatic).
+    pub max_memory_mb: Option<u64>,
+    /// PCG relative residual tolerance, default 1e-8.
+    pub pcg_tolerance: Option<f64>,
+    /// PCG maximum iterations, default 5000.
+    pub pcg_max_iterations: Option<u32>,
 }
 
 /// `[output]` table: what artifacts a run leaves behind.

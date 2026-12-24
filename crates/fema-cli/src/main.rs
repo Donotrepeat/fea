@@ -22,6 +22,9 @@ use tracing_subscriber::EnvFilter;
 use crate::cli::{Cli, Command};
 
 fn main() -> ExitCode {
+    if std::env::var_os(fema_pipeline::worker::WORKER_ENV).is_some() {
+        std::process::exit(fema_pipeline::worker::run_from_env());
+    }
     let args = Cli::parse();
 
     // Tracing goes to stderr. The env-filter default is `warn`: user-visible

@@ -166,6 +166,7 @@ pub fn solve_modal_with_stats(
         tolerance,
         max_subspace: None,
         seed: 1,
+        max_memory_mb: input.case.solver.max_memory_mb,
     };
 
     // A request with the default (negative) shift first; on convergence

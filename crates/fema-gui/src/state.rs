@@ -159,6 +159,37 @@ pub struct AppState {
     /// after the current frame has rendered, because the Results panel has no
     /// access to the renderer. `None` when no export is pending.
     pub export_request: Option<ExportAction>,
+    /// Whether the bottom log drawer is expanded (UI-only, additive).
+    pub log_open: bool,
+    /// Whether the right inspector is showing validation instead of the
+    /// selected tree item's editor (UI-only, additive).
+    pub show_validation: bool,
+    /// Whether the section-plane controls are shown in the right inspector
+    /// (UI-only, additive).
+    pub section_open: bool,
+    /// Geometry spec captured by the most recent successful import
+    /// (additive). Compared with `case.geometry` to flag stale imports after
+    /// STL option edits; `None` before the first import.
+    pub imported_geometry_spec: Option<GeometrySpec>,
+    /// Last geometry-import error, kept visible in the Geometry panel until
+    /// the next import attempt or file choice (additive).
+    pub geometry_import_error: Option<String>,
+}
+
+impl AppState {
+    /// Resolves `[geometry].file` against the case file's directory, falling
+    /// back to the current working directory for unsaved documents.
+    #[must_use]
+    pub fn resolve_geometry_path(&self) -> PathBuf {
+        let file = &self.case.geometry.file;
+        if file.is_absolute() {
+            file.clone()
+        } else if let Some(dir) = self.case_path.as_deref().and_then(Path::parent) {
+            dir.join(file)
+        } else {
+            std::env::current_dir().map_or_else(|_| file.clone(), |cwd| cwd.join(file))
+        }
+    }
 }
 
 /// Face selection state (contracts §16).
@@ -532,6 +563,11 @@ impl AppState {
             gui_config_override: None,
             export_watermark: false,
             export_request: None,
+            log_open: false,
+            show_validation: false,
+            section_open: false,
+            imported_geometry_spec: None,
+            geometry_import_error: None,
         };
         if let Some(err) = library_warning {
             warn!(
@@ -575,6 +611,9 @@ impl AppState {
             source: source.into(),
             text: text.into(),
         });
+        if level == LogLevel::Error {
+            self.log_open = true;
+        }
     }
 
     /// Bumps [`AppState::scene_version`]; call whenever geometry, mesh or
@@ -597,6 +636,9 @@ impl AppState {
         self.save_confirm = None;
         self.selection = Selection::default();
         self.tree_selection = TreeItem::None;
+        self.show_validation = false;
+        self.imported_geometry_spec = None;
+        self.geometry_import_error = None;
         self.probe_visibility = BTreeSet::new();
         self.jobs.residuals.clear();
         self.streamline_cache.clear();

@@ -1435,11 +1435,14 @@ fn list_row(ui: &mut Ui, row: ListRow<'_>) -> RowAction {
             ui.visuals_mut().override_text_color = Some(weak);
         }
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(row.selected, row.label)
-                .on_hover_text(row.edit_hover)
-                .clicked()
-            {
+            let label_width = (ui.available_width() - 160.0).max(80.0);
+            let label = ui
+                .add_sized(
+                    [label_width, ui.spacing().interact_size.y],
+                    egui::Button::selectable(row.selected, &row.label).truncate(),
+                )
+                .on_hover_text(row.edit_hover);
+            if label.clicked() {
                 action = RowAction::Select;
             }
             diagnostic_badges(ui, row.errors, row.warnings);
@@ -1533,6 +1536,8 @@ fn group_controls(
             Some(name) => name.to_owned(),
         };
         egui::ComboBox::from_id_salt(id_salt)
+            .width(180.0)
+            .truncate()
             .selected_text(selected_text)
             .show_ui(ui, |ui| {
                 if optional

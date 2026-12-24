@@ -1273,6 +1273,31 @@ fn solver_processes_and_threads_must_be_at_least_one() {
     assert!(report.has_errors());
 }
 
+#[test]
+fn solver_memory_and_pcg_settings_are_validated() {
+    let mut case = structural();
+    case.solver.max_memory_mb = Some(8);
+    case.solver.pcg_tolerance = Some(0.0);
+    case.solver.pcg_max_iterations = Some(0);
+    let report = validate(&case);
+    assert_eq!(
+        paths(&report),
+        vec![
+            "solver.max_memory_mb".to_owned(),
+            "solver.pcg_tolerance".to_owned(),
+            "solver.pcg_max_iterations".to_owned(),
+        ]
+    );
+    assert!(report.has_errors());
+
+    let mut valid = structural();
+    valid.solver.method = Some(fema_core::case::SolverMethod::Pcg);
+    valid.solver.max_memory_mb = Some(1024);
+    valid.solver.pcg_tolerance = Some(1.0e-8);
+    valid.solver.pcg_max_iterations = Some(500);
+    assert!(validate(&valid).diagnostics.is_empty());
+}
+
 // --- accumulation & ordering ---
 
 #[test]

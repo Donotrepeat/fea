@@ -10,6 +10,16 @@
 //!
 //! Both factorizations own their symbolic structure, so a single
 //! [`SparseFactor`] can be reused for many solves of the same matrix.
+//!
+//! On top of the raw factorization this module provides a direct-factor
+//! memory estimate ([`estimate_spd_factor_memory`]), a machine budget
+//! ([`solve_memory_budget`]), and the SPD method selector
+//! [`solve_spd_system`] that chooses between direct Cholesky and
+//! Jacobi-preconditioned CG ([`pcg_solve`]) according to `[solver] method`
+//! and the budget.
+
+mod memory;
+mod pcg;
 
 use std::time::Instant;
 
@@ -18,10 +28,17 @@ use faer::sparse::linalg::solvers::{Llt, Lu};
 // sparse factor types implement it through `SolveCore`.
 use faer::linalg::solvers::Solve;
 use faer::{MatMut, Side};
+use fema_core::CancelToken;
+use fema_core::case::{SolverMethod, SolverSpec};
 use thiserror::Error;
 use tracing::debug;
 
 use crate::pattern::SpMat;
+
+pub use memory::{
+    FactorMemoryEstimate, MemoryBudget, MemoryInfo, estimate_spd_factor_memory, solve_memory_budget,
+};
+pub use pcg::{DEFAULT_PCG_MAX_ITERATIONS, DEFAULT_PCG_TOLERANCE, PcgOptions, PcgStats, pcg_solve};
 
 /// Which kind of factorization to build for a sparse linear system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +61,42 @@ pub enum SolverError {
     /// The matrix is singular (rank deficient).
     #[error("matrix is singular")]
     Singular,
+    /// The direct factorization is estimated to need more memory than the
+    /// configured/automatic budget.
+    #[error(
+        "direct sparse solve needs about {needed_gib:.2} GiB ({l_nnz} factor \
+         non-zeros), but the memory budget is {budget_gib:.2} GiB; {hint}"
+    )]
+    MemoryBudget {
+        /// Estimated peak allocation for the factor [bytes].
+        needed_bytes: u64,
+        /// Effective budget [bytes].
+        budget_bytes: u64,
+        /// Estimated `nnz(L)`.
+        l_nnz: u64,
+        /// Estimated size in GiB (for display).
+        needed_gib: f64,
+        /// Effective budget in GiB (for display).
+        budget_gib: f64,
+        /// User-facing remediation hint.
+        hint: String,
+    },
+    /// The iterative solver did not reach the requested tolerance within the
+    /// iteration limit.
+    #[error(
+        "PCG did not converge in {iterations} iteration(s) (last relative \
+         residual {residual:.3e}); increase [solver] pcg_max_iterations or \
+         [solver] pcg_tolerance"
+    )]
+    NotConverged {
+        /// Iterations performed.
+        iterations: u64,
+        /// Last relative residual.
+        residual: f64,
+    },
+    /// The run was cancelled.
+    #[error(transparent)]
+    Cancelled(#[from] fema_core::Cancelled),
     /// Any other factorization failure (allocation failure, bad shape, …).
     #[error("factorization failed: {0}")]
     Other(String),
@@ -131,6 +184,28 @@ impl SparseFactor {
         })
     }
 
+    /// Factorizes `a` after checking an SPD factor's estimated memory against
+    /// `budget` (when supplied).
+    ///
+    /// Production call sites should prefer this over [`SparseFactor::factorize`]
+    /// so an oversized direct solve fails fast with
+    /// [`SolverError::MemoryBudget`] instead of exhausting machine memory.
+    pub fn factorize_checked(
+        a: &SpMat,
+        kind: FactorKind,
+        budget: Option<&MemoryBudget>,
+    ) -> Result<Self, SolverError> {
+        if kind == FactorKind::Spd
+            && let Some(budget) = budget
+        {
+            let estimate = estimate_spd_factor_memory(a)?;
+            if estimate.estimated_bytes > budget.limit_bytes {
+                return Err(memory_budget_error(a, estimate, budget));
+            }
+        }
+        Self::factorize(a, kind)
+    }
+
     /// The factorization kind this factor was built with.
     pub fn kind(&self) -> FactorKind {
         match self.inner {
@@ -186,6 +261,213 @@ impl SparseFactor {
             Factor::Lu(f) => Solve::solve_in_place(&**f, rhs),
         }
     }
+}
+
+fn memory_budget_error(
+    _a: &SpMat,
+    estimate: FactorMemoryEstimate,
+    budget: &MemoryBudget,
+) -> SolverError {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    SolverError::MemoryBudget {
+        needed_bytes: estimate.estimated_bytes,
+        budget_bytes: budget.limit_bytes,
+        l_nnz: estimate.l_nnz,
+        needed_gib: estimate.estimated_bytes as f64 / GIB,
+        budget_gib: budget.limit_bytes as f64 / GIB,
+        hint: "reduce the mesh size, raise [solver] max_memory_mb, or switch \
+               [solver] method to \"pcg\""
+            .to_owned(),
+    }
+}
+
+/// Which linear-solve method was actually used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearMethod {
+    /// Direct sparse Cholesky factorization.
+    Direct,
+    /// Jacobi-preconditioned conjugate gradient.
+    Pcg,
+}
+
+impl LinearMethod {
+    /// Lower-case label for logs.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Pcg => "pcg",
+        }
+    }
+}
+
+/// Options for [`solve_spd_system`], built from `[solver]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpdSolveOptions {
+    /// `auto`, `direct` or `pcg`.
+    pub method: SolverMethod,
+    /// Explicit direct-factor memory cap [MiB], if any.
+    pub max_memory_mb: Option<u64>,
+    /// PCG parameters.
+    pub pcg: PcgOptions,
+}
+
+impl Default for SpdSolveOptions {
+    fn default() -> Self {
+        Self {
+            method: SolverMethod::Auto,
+            max_memory_mb: None,
+            pcg: PcgOptions::default(),
+        }
+    }
+}
+
+impl SpdSolveOptions {
+    /// Reads the SPD linear-solver knobs from a case `[solver]` table.
+    #[must_use]
+    pub fn from_solver_spec(spec: &SolverSpec) -> Self {
+        Self {
+            method: spec.method.unwrap_or_default(),
+            max_memory_mb: spec.max_memory_mb,
+            pcg: PcgOptions {
+                tolerance: spec.pcg_tolerance.unwrap_or(DEFAULT_PCG_TOLERANCE),
+                max_iterations: spec
+                    .pcg_max_iterations
+                    .unwrap_or(DEFAULT_PCG_MAX_ITERATIONS),
+            },
+        }
+    }
+}
+
+/// Resolved method choice and diagnostics for an SPD system.
+#[derive(Debug, Clone, Copy)]
+pub struct SpdSolvePlan {
+    /// Chosen method.
+    pub method: LinearMethod,
+    /// Estimated direct-factor memory.
+    pub factor_estimate: FactorMemoryEstimate,
+    /// Effective memory budget, when known.
+    pub budget: Option<MemoryBudget>,
+}
+
+/// Resolves `auto`/`direct`/`pcg` against the direct-factor memory estimate.
+///
+/// # Errors
+/// [`SolverError::MemoryBudget`] when `method = direct` and the estimate
+/// exceeds the budget, or an estimator failure.
+pub fn plan_spd_solve(a: &SpMat, opts: &SpdSolveOptions) -> Result<SpdSolvePlan, SolverError> {
+    let factor_estimate = estimate_spd_factor_memory(a)?;
+    let info = MemoryInfo::read();
+    let budget = solve_memory_budget(opts.max_memory_mb, info.as_ref());
+    let over_budget = budget.is_some_and(|b| factor_estimate.estimated_bytes > b.limit_bytes);
+    let method = match opts.method {
+        SolverMethod::Pcg => LinearMethod::Pcg,
+        SolverMethod::Direct => {
+            if over_budget {
+                let budget = budget.expect("over_budget implies a budget");
+                return Err(memory_budget_error(a, factor_estimate, &budget));
+            }
+            LinearMethod::Direct
+        }
+        SolverMethod::Auto => {
+            if over_budget {
+                LinearMethod::Pcg
+            } else {
+                LinearMethod::Direct
+            }
+        }
+    };
+    Ok(SpdSolvePlan {
+        method,
+        factor_estimate,
+        budget,
+    })
+}
+
+/// Result of an SPD solve including method-selection diagnostics.
+#[derive(Debug, Clone)]
+pub struct SpdSolveOutcome {
+    /// Solution vector `x`.
+    pub solution: Vec<f64>,
+    /// Method actually used.
+    pub method_used: LinearMethod,
+    /// Direct-factor memory estimate (computed for both methods).
+    pub factor_estimate: FactorMemoryEstimate,
+    /// Effective memory budget, when one could be determined.
+    pub budget: Option<MemoryBudget>,
+    /// PCG iteration statistics when PCG ran.
+    pub pcg_stats: Option<PcgStats>,
+}
+
+/// Solves an SPD system `A x = b`, selecting direct Cholesky or PCG according
+/// to `opts` and the memory budget.
+///
+/// `on_pcg_iteration` is called after each PCG iteration with `(iteration,
+/// relative residual)`.
+///
+/// # Errors
+/// * [`SolverError::MemoryBudget`] when `method = direct` and the factor
+///   estimate exceeds the budget.
+/// * [`SolverError::NotPositiveDefinite`] from either solver.
+/// * [`SolverError::NotConverged`] when PCG exhausts its iteration budget.
+/// * [`SolverError::Cancelled`] when `cancel` fires during PCG.
+pub fn solve_spd_system(
+    a: &SpMat,
+    b: Vec<f64>,
+    opts: &SpdSolveOptions,
+    cancel: &CancelToken,
+    on_pcg_iteration: &mut dyn FnMut(u64, f64),
+) -> Result<SpdSolveOutcome, SolverError> {
+    let plan = plan_spd_solve(a, opts)?;
+    solve_spd_with_plan(a, b, opts, plan, cancel, on_pcg_iteration)
+}
+
+/// Solves `A x = b` using an already-resolved [`SpdSolvePlan`] (avoids
+/// repeating the symbolic memory estimate when the caller already logged it).
+///
+/// # Errors
+/// See [`solve_spd_system`].
+pub fn solve_spd_with_plan(
+    a: &SpMat,
+    mut b: Vec<f64>,
+    opts: &SpdSolveOptions,
+    plan: SpdSolvePlan,
+    cancel: &CancelToken,
+    on_pcg_iteration: &mut dyn FnMut(u64, f64),
+) -> Result<SpdSolveOutcome, SolverError> {
+    if a.nrows() != a.ncols() || b.len() != a.nrows() {
+        return Err(SolverError::Other(format!(
+            "shape mismatch: matrix {}×{}, rhs {}",
+            a.nrows(),
+            a.ncols(),
+            b.len()
+        )));
+    }
+    if plan.method == LinearMethod::Pcg {
+        let (solution, stats) = pcg_solve(a, &b, &opts.pcg, cancel, on_pcg_iteration)?;
+        return Ok(SpdSolveOutcome {
+            solution,
+            method_used: LinearMethod::Pcg,
+            factor_estimate: plan.factor_estimate,
+            budget: plan.budget,
+            pcg_stats: Some(stats),
+        });
+    }
+
+    if let Some(budget) = plan.budget.as_ref()
+        && plan.factor_estimate.estimated_bytes > budget.limit_bytes
+    {
+        return Err(memory_budget_error(a, plan.factor_estimate, budget));
+    }
+    let factor = SparseFactor::factorize(a, FactorKind::Spd)?;
+    factor.solve_in_place(&mut b);
+    Ok(SpdSolveOutcome {
+        solution: b,
+        method_used: LinearMethod::Direct,
+        factor_estimate: plan.factor_estimate,
+        budget: plan.budget,
+        pcg_stats: None,
+    })
 }
 
 /// A square linear operator `y = A · x`, used where only its action on a

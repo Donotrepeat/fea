@@ -40,14 +40,15 @@ crossbeam-channel.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 chrono.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 approx.workspace = true
 base64.workspace = true
-tempfile.workspace = true
 insta.workspace = true
 fema-testkit.workspace = true

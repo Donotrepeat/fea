@@ -18,18 +18,27 @@
 //! existing results directory and regenerates the report there instead of
 //! re-running the pipeline.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use egui::Context as EguiContext;
 
 use fema_core::Mesh;
+use fema_core::case::GeometrySpec;
+use fema_core::process::{ProcessError, ProcessOutput, ProcessSpec, run_streaming};
 use fema_core::progress::{
-    CancelToken, LogLevel, ProgressEvent, ProgressSink, RunContext, Stage, format_residuals,
+    CancelToken, LogLevel, NullSink, ProgressEvent, ProgressSink, RunContext, Stage,
+    format_residuals,
 };
 use fema_core::tools::ToolPaths;
 use fema_geometry::GeometryModel;
+use fema_pipeline::worker::{
+    PROTOCOL_VERSION, REQUEST_ENV, WORKER_ENV, WorkerMessage, WorkerRequest, WorkerResult,
+    write_request,
+};
 use fema_pipeline::{PipelineError, RunOptions, StopAfter};
 use fema_post::{MeshQualityReport, ResultsDir, Summary};
 
@@ -150,6 +159,9 @@ pub struct JobOutput {
     pub summary: Option<Summary>,
     /// Geometry model produced by an [`JobKind::ImportGeometry`] job.
     pub geometry: Option<Arc<GeometryModel>>,
+    /// Geometry spec the imported model was built from (so the UI can tell
+    /// when edits to STL options make the loaded model stale).
+    pub geometry_spec: Option<GeometrySpec>,
 }
 
 /// Payload of a [`JobKind::Report`] job that regenerates the report from an
@@ -355,6 +367,19 @@ impl ProgressSink for EventSink {
     }
 }
 
+/// Payload of an importer job that uses a spec snapshot captured by the UI
+/// instead of re-reading a saved case file.
+#[derive(Debug, Clone)]
+struct GeometryImportJob {
+    /// Snapshot of `[geometry]` (file path, STL scale/feature angle).
+    spec: GeometrySpec,
+    /// Directory relative `spec.file` paths resolve against.
+    base_dir: PathBuf,
+    /// Work directory for the gmsh preview files. `None` uses a temporary
+    /// directory that is removed when the worker finishes (unsaved cases).
+    work_dir: Option<PathBuf>,
+}
+
 /// Data moved into the worker thread (owned copies only — no GUI state).
 struct Worker {
     kind: JobKind,
@@ -368,6 +393,9 @@ struct Worker {
     /// into a report regeneration from existing results instead of a full
     /// pipeline run.
     report_image: Option<ReportImageJob>,
+    /// Set only by [`start_geometry_import`]: imports this snapshot without
+    /// reading a saved case file.
+    geometry_job: Option<GeometryImportJob>,
 }
 
 impl Worker {
@@ -392,9 +420,15 @@ impl Worker {
             JobResult::Cancelled
         } else {
             match self.kind {
-                JobKind::ImportGeometry => run_geometry_import(&self.case_path, &ctx),
+                JobKind::ImportGeometry => match self.geometry_job {
+                    Some(job) => run_geometry_import_spec(job, &ctx),
+                    None => run_geometry_import(&self.case_path, &ctx),
+                },
                 JobKind::Mesh | JobKind::Solve | JobKind::Report => match self.report_image {
                     Some(report) => run_report_regeneration(report, &ctx),
+                    None if use_isolated_worker() => {
+                        run_pipeline_isolated(self.kind, &self.case_path, &self.opts, &ctx)
+                    }
                     None => run_pipeline(self.kind, &self.case_path, &self.opts, &ctx),
                 },
             }
@@ -517,47 +551,13 @@ fn run_pipeline(kind: JobKind, case_path: &Path, opts: &RunOptions, ctx: &RunCon
             if ctx.is_cancelled() {
                 return JobResult::Cancelled;
             }
-            let results_dir = outcome.results_dir;
-            // CFD results store an unstructured mesh (not a Tet10 FEM mesh):
-            // `read_mesh` only reads Tet10 meshes, so skip it for that kind
-            // and let `load_results` load the `ResultSet` (including the
-            // unstructured mesh and patches) on the GUI thread.
-            let unstructured = ResultsDir::open(&results_dir)
-                .and_then(|dir| dir.read_manifest())
-                .is_ok_and(|manifest| {
-                    manifest.mesh_kind == fema_post::store::MESH_KIND_UNSTRUCTURED
-                });
-            let mesh = if unstructured {
-                None
-            } else {
-                match ResultsDir::open(&results_dir).and_then(|dir| dir.read_mesh()) {
-                    Ok(mesh) => Some(Arc::new(mesh)),
-                    Err(err) if kind == JobKind::Mesh => {
-                        return JobResult::Failed(format!(
-                            "reading mesh from {} failed: {err}",
-                            results_dir.display()
-                        ));
-                    }
-                    Err(err) => {
-                        ctx.log(
-                            LogLevel::Warn,
-                            "results",
-                            format!("reading mesh from {} failed: {err}", results_dir.display()),
-                        );
-                        None
-                    }
-                }
-            };
-            if ctx.is_cancelled() {
-                return JobResult::Cancelled;
-            }
-            JobResult::Completed(Box::new(JobOutput {
-                results_dir: Some(results_dir),
-                mesh,
-                quality: outcome.quality,
-                summary: outcome.summary,
-                geometry: None,
-            }))
+            complete_from_results(
+                kind,
+                outcome.results_dir,
+                outcome.quality,
+                outcome.summary,
+                ctx,
+            )
         }
         Err(err) => {
             if ctx.is_cancelled() || matches!(err, PipelineError::Cancelled(_)) {
@@ -566,6 +566,341 @@ fn run_pipeline(kind: JobKind, case_path: &Path, opts: &RunOptions, ctx: &RunCon
                 JobResult::Failed(err.to_string())
             }
         }
+    }
+}
+
+/// Reloads the mesh from a completed results directory and builds the job
+/// output (shared by the in-process and isolated pipeline paths).
+fn complete_from_results(
+    kind: JobKind,
+    results_dir: PathBuf,
+    quality: Option<MeshQualityReport>,
+    summary: Option<Summary>,
+    ctx: &RunContext,
+) -> JobResult {
+    // CFD results store an unstructured mesh (not a Tet10 FEM mesh):
+    // `read_mesh` only reads Tet10 meshes, so skip it for that kind
+    // and let `load_results` load the `ResultSet` (including the
+    // unstructured mesh and patches) on the GUI thread.
+    let unstructured = ResultsDir::open(&results_dir)
+        .and_then(|dir| dir.read_manifest())
+        .is_ok_and(|manifest| manifest.mesh_kind == fema_post::store::MESH_KIND_UNSTRUCTURED);
+    let mesh = if unstructured {
+        None
+    } else {
+        match ResultsDir::open(&results_dir).and_then(|dir| dir.read_mesh()) {
+            Ok(mesh) => Some(Arc::new(mesh)),
+            Err(err) if kind == JobKind::Mesh => {
+                return JobResult::Failed(format!(
+                    "reading mesh from {} failed: {err}",
+                    results_dir.display()
+                ));
+            }
+            Err(err) => {
+                ctx.log(
+                    LogLevel::Warn,
+                    "results",
+                    format!("reading mesh from {} failed: {err}", results_dir.display()),
+                );
+                None
+            }
+        }
+    };
+    if ctx.is_cancelled() {
+        return JobResult::Cancelled;
+    }
+    JobResult::Completed(Box::new(JobOutput {
+        results_dir: Some(results_dir),
+        mesh,
+        quality,
+        summary,
+        geometry: None,
+        geometry_spec: None,
+    }))
+}
+
+/// Returns true when pipeline jobs should run in a child worker process.
+///
+/// Disabled for test binaries (`current_exe()` is a `deps/...` harness, not
+/// `fema`/`fema-gui`) and when `FEMA_IN_PROCESS_JOBS` is set.
+fn use_isolated_worker() -> bool {
+    if std::env::var_os("FEMA_IN_PROCESS_JOBS").is_some() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    matches!(
+        exe.file_stem().and_then(|s| s.to_str()),
+        Some("fema" | "fema-gui")
+    )
+}
+
+/// Conservative memory cap for an isolated worker scope [bytes]: 85 % of
+/// currently available RAM (leaving headroom for the rest of the desktop,
+/// while covering the worker's mesh/model plus the solver's 70 % budget).
+fn scope_memory_cap_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut available_kb = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            available_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+            break;
+        }
+    }
+    let available = available_kb?.saturating_mul(1024);
+    Some(available.saturating_mul(85) / 100)
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Parsed state of one isolated worker stream.
+#[derive(Default)]
+struct WorkerParseState {
+    result: Option<WorkerResult>,
+}
+
+fn run_worker_process(
+    spec: &ProcessSpec,
+    ctx: &RunContext,
+    state: &mut WorkerParseState,
+) -> Result<ProcessOutput, ProcessError> {
+    let stream_ctx = RunContext {
+        progress: Arc::new(NullSink),
+        cancel: ctx.cancel.clone(),
+        tools: ctx.tools.clone(),
+    };
+    run_streaming(spec, &stream_ctx, &mut |_kind, line| {
+        match serde_json::from_str::<WorkerMessage>(line) {
+            Ok(WorkerMessage::Result {
+                ok,
+                error,
+                results_dir,
+                summary,
+                quality,
+                check_mesh,
+                stage_times,
+            }) => {
+                state.result = Some(WorkerResult {
+                    ok,
+                    error,
+                    results_dir,
+                    summary: summary.map(|boxed| *boxed),
+                    quality: quality.map(|boxed| *boxed),
+                    check_mesh,
+                    stage_times,
+                });
+            }
+            Ok(message) => {
+                if let Some(event) = message.to_progress() {
+                    ctx.progress.event(event);
+                }
+            }
+            Err(_) => {
+                // Non-protocol output (e.g. a wrapper diagnostic) is kept out
+                // of the structured log; run_streaming retains stderr tails.
+            }
+        }
+    })
+}
+
+fn is_oom_failure(tail: &str, signal: Option<i32>, code: Option<i32>) -> bool {
+    if signal == Some(9) || code == Some(137) {
+        return true;
+    }
+    let lower = tail.to_ascii_lowercase();
+    lower.contains("oom-kill")
+        || lower.contains("out of memory")
+        || lower.contains("killed process")
+        || lower.contains("memory limit")
+        || lower.contains("oom")
+}
+
+/// Runs a pipeline job in an isolated child process (its own systemd user
+/// scope with a memory cap when available), streaming structured events back.
+fn run_pipeline_isolated(
+    kind: JobKind,
+    case_path: &Path,
+    opts: &RunOptions,
+    ctx: &RunContext,
+) -> JobResult {
+    let Ok(exe) = std::env::current_exe() else {
+        ctx.log(
+            LogLevel::Warn,
+            "jobs",
+            "could not resolve the fema executable; running in-process",
+        );
+        return run_pipeline(kind, case_path, opts, ctx);
+    };
+    let mut run_opts = opts.clone();
+    if kind == JobKind::Mesh {
+        run_opts.stop_after = StopAfter::Mesh;
+    }
+    let request = WorkerRequest {
+        protocol: PROTOCOL_VERSION,
+        case_path: case_path.to_path_buf(),
+        options: run_opts,
+    };
+    let mut request_file = match tempfile::NamedTempFile::new() {
+        Ok(file) => file,
+        Err(err) => {
+            return JobResult::Failed(format!("creating worker request file failed: {err}"));
+        }
+    };
+    if let Err(err) =
+        write_request(request_file.path(), &request).and_then(|()| request_file.flush())
+    {
+        return JobResult::Failed(format!("writing worker request failed: {err}"));
+    }
+    let env = vec![
+        (WORKER_ENV.to_owned(), "1".to_owned()),
+        (
+            REQUEST_ENV.to_owned(),
+            request_file.path().display().to_string(),
+        ),
+    ];
+    let direct_spec = ProcessSpec {
+        program: exe.clone(),
+        args: Vec::new(),
+        cwd: None,
+        env: env.clone(),
+        log_file: None,
+        source_label: "fema-solve".to_owned(),
+    };
+    let cap = scope_memory_cap_bytes();
+    let systemd_run = find_in_path("systemd-run");
+    let scope_spec = match (&systemd_run, cap) {
+        (Some(systemd_run), Some(cap)) => {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let unit = format!("fema-{}-{}-{nanos}.scope", kind.slug(), std::process::id());
+            Some(ProcessSpec {
+                program: systemd_run.clone(),
+                args: vec![
+                    "--user".to_owned(),
+                    "--scope".to_owned(),
+                    "--quiet".to_owned(),
+                    "--collect".to_owned(),
+                    "--slice=app.slice".to_owned(),
+                    format!("--unit={unit}"),
+                    "-p".to_owned(),
+                    format!("MemoryMax={cap}"),
+                    "-p".to_owned(),
+                    "MemorySwapMax=0".to_owned(),
+                    "--".to_owned(),
+                    exe.display().to_string(),
+                ],
+                cwd: None,
+                env: env.clone(),
+                log_file: None,
+                source_label: "fema-solve".to_owned(),
+            })
+        }
+        _ => None,
+    };
+
+    if scope_spec.is_some() {
+        ctx.log(
+            LogLevel::Info,
+            "jobs",
+            format!(
+                "{} job running in isolated systemd scope (MemoryMax={} MiB, MemorySwapMax=0)",
+                kind.label(),
+                cap.unwrap_or(0) / (1024 * 1024)
+            ),
+        );
+    }
+    let mut state = WorkerParseState::default();
+    let mut outcome: Option<Result<ProcessOutput, ProcessError>> = None;
+    if let Some(spec) = &scope_spec {
+        match run_worker_process(spec, ctx, &mut state) {
+            Ok(output) => outcome = Some(Ok(output)),
+            Err(ProcessError::Spawn { .. }) => {
+                state = WorkerParseState::default();
+                ctx.log(
+                    LogLevel::Warn,
+                    "jobs",
+                    format!(
+                        "could not start the systemd scope for the {} job; falling back to a plain child process (cgroup isolation unavailable)",
+                        kind.label()
+                    ),
+                );
+            }
+            Err(err) => outcome = Some(Err(err)),
+        }
+    }
+    if outcome.is_none() {
+        outcome = Some(run_worker_process(&direct_spec, ctx, &mut state));
+    }
+
+    match outcome.expect("direct or scope run always sets outcome") {
+        Ok(output) => {
+            if ctx.is_cancelled() {
+                return JobResult::Cancelled;
+            }
+            let Some(result) = state.result else {
+                return JobResult::Failed(format!(
+                    "the solve worker exited without reporting a result (exit {})",
+                    output
+                        .status_code
+                        .map_or_else(|| "signal".to_owned(), |code| code.to_string())
+                ));
+            };
+            if !result.ok {
+                return JobResult::Failed(
+                    result.error.unwrap_or_else(|| {
+                        "the solve worker reported an unknown failure".to_owned()
+                    }),
+                );
+            }
+            let Some(results_dir) = result.results_dir else {
+                return JobResult::Failed(
+                    "the solve worker reported success without a results directory".to_owned(),
+                );
+            };
+            complete_from_results(kind, results_dir, result.quality, result.summary, ctx)
+        }
+        Err(ProcessError::Cancelled(_)) => JobResult::Cancelled,
+        Err(ProcessError::Failed {
+            code, signal, tail, ..
+        }) => {
+            // A non-zero exit usually means the worker emitted a structured
+            // failure Result before exiting; prefer that message over the
+            // generic exit-status text.
+            if ctx.is_cancelled() {
+                return JobResult::Cancelled;
+            }
+            if let Some(result) = state.result
+                && !result.ok
+            {
+                return JobResult::Failed(
+                    result.error.unwrap_or_else(|| {
+                        "the solve worker reported an unknown failure".to_owned()
+                    }),
+                );
+            }
+            if is_oom_failure(&tail, signal, code) {
+                JobResult::Failed(format!(
+                    "the {} worker was killed, most likely because it exceeded its memory \
+                     budget (systemd-oomd or the kernel OOM killer terminated the isolated \
+                     worker scope); reduce the mesh size, lower [solver] max_memory_mb, or \
+                     use [solver] method = \"pcg\". Worker tail: {tail}",
+                    kind.label()
+                ))
+            } else {
+                JobResult::Failed(format!(
+                    "the {} worker failed (exit {code:?}): {tail}",
+                    kind.label()
+                ))
+            }
+        }
+        Err(err) => JobResult::Failed(format!("the {} worker failed: {err}", kind.label())),
     }
 }
 
@@ -595,6 +930,54 @@ fn run_geometry_import(case_path: &Path, ctx: &RunContext) -> JobResult {
             }
             JobResult::Completed(Box::new(JobOutput {
                 geometry: Some(Arc::new(model)),
+                geometry_spec: Some(loaded.case.geometry.clone()),
+                ..JobOutput::default()
+            }))
+        }
+        Err(err) => {
+            if ctx.is_cancelled() {
+                JobResult::Cancelled
+            } else {
+                JobResult::Failed(err.to_string())
+            }
+        }
+    }
+}
+
+/// Imports geometry from a UI-captured [`GeometryImportJob`] snapshot, so an
+/// unsaved case can be imported without writing a case file first. Uses a
+/// temporary work directory when the document has no saved path.
+fn run_geometry_import_spec(job: GeometryImportJob, ctx: &RunContext) -> JobResult {
+    let _temp_dir;
+    let work_dir = match job.work_dir {
+        Some(dir) => {
+            _temp_dir = None;
+            dir
+        }
+        None => match tempfile::Builder::new().prefix("fema-geometry-").tempdir() {
+            Ok(temp) => {
+                let dir = temp.path().join("geometry");
+                _temp_dir = Some(temp);
+                dir
+            }
+            Err(err) => {
+                return JobResult::Failed(format!(
+                    "creating a temporary geometry work directory failed: {err}"
+                ));
+            }
+        },
+    };
+    if ctx.is_cancelled() {
+        return JobResult::Cancelled;
+    }
+    match fema_geometry::load_geometry(&job.spec, &job.base_dir, &work_dir, ctx) {
+        Ok(model) => {
+            if ctx.is_cancelled() {
+                return JobResult::Cancelled;
+            }
+            JobResult::Completed(Box::new(JobOutput {
+                geometry: Some(Arc::new(model)),
+                geometry_spec: Some(job.spec),
                 ..JobOutput::default()
             }))
         }
@@ -693,6 +1076,65 @@ pub fn start(
         tx,
         repaint: state.jobs.repaint.clone(),
         report_image: None,
+        geometry_job: None,
+    };
+    spawn_worker(worker, state)
+}
+
+/// Starts a geometry-import job from a UI-captured [`GeometrySpec`] snapshot.
+///
+/// Unlike [`start`], this does not require a saved case file: the worker
+/// resolves `spec.file` against `base_dir` and uses `work_dir` for gmsh
+/// preview files when supplied (unsaved documents pass `None` so the worker
+/// uses a temporary directory).
+///
+/// # Errors
+/// Returns the refusal message when a job is already running, or when the
+/// worker thread cannot be spawned.
+pub fn start_geometry_import(
+    spec: GeometrySpec,
+    base_dir: PathBuf,
+    work_dir: Option<PathBuf>,
+    state: &mut AppState,
+) -> Result<(), String> {
+    if let Some(running) = state.jobs.kind {
+        let kind = JobKind::ImportGeometry;
+        let message = format!(
+            "a {} job is already running — cancel it before starting {}",
+            running.label(),
+            kind.label()
+        );
+        state.jobs.toast = Some(message.clone());
+        state.push_log(LogLevel::Warn, "jobs", message.clone());
+        return Err(message);
+    }
+
+    let (tx, rx) = unbounded();
+    let cancel = Arc::new(CancelToken::new());
+    let subject = spec.file.display().to_string();
+    install_job(
+        JobKind::ImportGeometry,
+        subject,
+        rx,
+        Arc::clone(&cancel),
+        state,
+    );
+    state.geometry_import_error = None;
+
+    let worker = Worker {
+        kind: JobKind::ImportGeometry,
+        case_path: base_dir.join("geometry-import"),
+        opts: RunOptions::default(),
+        tools: state.tools.clone(),
+        cancel,
+        tx,
+        repaint: state.jobs.repaint.clone(),
+        report_image: None,
+        geometry_job: Some(GeometryImportJob {
+            spec,
+            base_dir,
+            work_dir,
+        }),
     };
     spawn_worker(worker, state)
 }
@@ -748,6 +1190,7 @@ pub fn start_report_image(
             png,
             results_dir: results_dir.to_path_buf(),
         }),
+        geometry_job: None,
     };
     spawn_worker(worker, state)
 }
@@ -852,7 +1295,7 @@ pub fn apply_event(state: &mut AppState, event: JobEvent) {
             let message = format!("iteration {iteration}: {}", format_residuals(&values));
             let previous = state.jobs.progress.as_ref().map_or(0.0, |(_, f)| *f);
             state.jobs.progress = Some((message.clone(), previous));
-            state.push_log(LogLevel::Info, "cfd", message);
+            state.push_log(LogLevel::Info, "solver", message);
             state.jobs.record_residual(iteration, time, values);
         }
         JobEvent::Done(result) => apply_done(state, result),
@@ -867,8 +1310,11 @@ fn apply_done(state: &mut AppState, result: JobResult) {
         JobResult::Completed(output) => {
             let output = *output;
             let mut scene_changed = false;
+            let geometry_spec = output.geometry_spec.clone();
             if let Some(geometry) = output.geometry {
                 state.geometry = Some(geometry);
+                state.imported_geometry_spec = geometry_spec;
+                state.geometry_import_error = None;
                 state.view.display = DisplayMode::Geometry;
                 scene_changed = true;
             }
@@ -910,6 +1356,9 @@ fn apply_done(state: &mut AppState, result: JobResult) {
             state.push_log(LogLevel::Info, "jobs", format!("{label} job cancelled"));
         }
         JobResult::Failed(message) => {
+            if matches!(kind, Some(JobKind::ImportGeometry)) {
+                state.geometry_import_error = Some(message.clone());
+            }
             state.push_log(LogLevel::Error, "jobs", message.clone());
             state.jobs.toast = Some(message);
         }
@@ -1123,6 +1572,57 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_geometry_import_runs_for_unsaved_case_with_temp_workdir() {
+        let dir = TempDir::new().expect("tempdir");
+        let _case_path = write_mesh_case(&dir);
+        let msh = dir.path().join("box.msh");
+        let mut state = AppState::for_tests();
+        state.case.geometry.file = msh.clone();
+        state.dirty = true;
+        let version_before = state.scene_version;
+
+        crate::panels::mesh::start_geometry_import_job(&mut state)
+            .expect("unsaved .msh import must start without a saved case");
+        assert!(state.jobs.is_busy());
+        poll_until_idle(&mut state, Duration::from_secs(15));
+
+        assert!(state.geometry.is_some(), "geometry populated on Done");
+        assert_eq!(
+            state.imported_geometry_spec.as_ref(),
+            Some(&state.case.geometry),
+            "the imported spec is recorded for staleness checks"
+        );
+        assert!(state.geometry_import_error.is_none());
+        assert!(state.case_path.is_none());
+        assert!(state.scene_version > version_before);
+        assert!(
+            !dir.path().join("untitled.results").exists(),
+            "unsaved imports must not create a results directory"
+        );
+    }
+
+    #[test]
+    fn failed_geometry_import_records_error_and_opens_the_log() {
+        let dir = TempDir::new().expect("tempdir");
+        let bad = dir.path().join("broken.msh");
+        std::fs::write(&bad, "this is not a mesh").expect("write broken msh fixture");
+        let mut state = AppState::for_tests();
+        state.case.geometry.file = bad;
+        state.dirty = true;
+        state.log_open = false;
+
+        crate::panels::mesh::start_geometry_import_job(&mut state).expect("start import");
+        poll_until_idle(&mut state, Duration::from_secs(15));
+
+        assert!(state.geometry.is_none());
+        assert!(
+            state.geometry_import_error.is_some(),
+            "failure is kept visible in the Geometry panel"
+        );
+        assert!(state.log_open, "error log opens the drawer");
+    }
+
+    #[test]
     fn residual_events_are_retained_capped_and_logged() {
         let mut state = AppState::for_tests();
         for iteration in 1..=(MAX_JOB_RESIDUALS as u64 + 5) {
@@ -1152,7 +1652,7 @@ mod tests {
             state
                 .log
                 .iter()
-                .any(|line| line.source == "cfd" && line.text.contains("iteration"))
+                .any(|line| line.source == "solver" && line.text.contains("iteration"))
         );
     }
 
@@ -1238,5 +1738,48 @@ mod tests {
         gate.release();
         poll_until_idle(&mut state, Duration::from_secs(15));
         assert!(state.jobs.kind.is_none());
+    }
+
+    #[test]
+    fn worker_stream_parser_extracts_result_and_forwards_events() {
+        let script = r#"printf '%s\n' '{"type":"stage_started","stage":"Solve"}' '{"type":"result","ok":true,"error":null,"results_dir":"/tmp/fema-result","summary":null,"quality":null,"check_mesh":null,"stage_times":[]}'"#;
+        let spec = ProcessSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            cwd: None,
+            env: Vec::new(),
+            log_file: None,
+            source_label: "test-worker".to_owned(),
+        };
+        let (tx, rx) = unbounded();
+        let sink = Arc::new(EventSink { tx, repaint: None });
+        let ctx = RunContext {
+            progress: sink,
+            cancel: CancelToken::new(),
+            tools: ToolPaths::default(),
+        };
+        let mut state = WorkerParseState::default();
+        run_worker_process(&spec, &ctx, &mut state).expect("worker process");
+        let events: Vec<JobEvent> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, JobEvent::Stage(fema_core::progress::Stage::Solve)))
+        );
+        let result = state.result.expect("terminal result parsed");
+        assert!(result.ok);
+        assert_eq!(result.results_dir, Some(PathBuf::from("/tmp/fema-result")));
+    }
+
+    #[test]
+    fn oom_failures_are_classified() {
+        assert!(is_oom_failure("", Some(9), None));
+        assert!(is_oom_failure("", None, Some(137)));
+        assert!(is_oom_failure(
+            "unit failed with result 'oom-kill'",
+            None,
+            Some(1)
+        ));
+        assert!(!is_oom_failure("syntax error in case file", None, Some(1)));
     }
 }

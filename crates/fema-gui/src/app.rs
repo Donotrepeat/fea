@@ -26,6 +26,30 @@ use crate::viewcube::CameraAnim;
 /// (paused window, debugger stop) must not jump the animation.
 const MAX_ANIM_DT: f32 = 0.1;
 
+/// Persistent ids and width bounds of the shell's side panels. Shared with the
+/// headless layout regression tests so the bounds they enforce are the real
+/// ones.
+const TREE_PANEL_ID: &str = "fema_sidebar";
+const TREE_DEFAULT_WIDTH: f32 = 280.0;
+const TREE_MIN_WIDTH: f32 = 220.0;
+const TREE_MAX_WIDTH: f32 = 340.0;
+const INSPECTOR_PANEL_ID: &str = "fema_inspector_panel";
+const INSPECTOR_DEFAULT_WIDTH: f32 = 340.0;
+const INSPECTOR_MIN_WIDTH: f32 = 300.0;
+const INSPECTOR_MAX_WIDTH: f32 = 440.0;
+
+/// Effective tree maximum width for a window: narrows on small windows so the
+/// viewport keeps at least half of the width.
+fn tree_max_width(window_width: f32) -> f32 {
+    (window_width * 0.22).clamp(TREE_MIN_WIDTH, TREE_MAX_WIDTH)
+}
+
+/// Effective inspector maximum width for a window (shares the viewport-first
+/// budget with [`tree_max_width`]).
+fn inspector_max_width(window_width: f32) -> f32 {
+    (window_width * 0.27).clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH)
+}
+
 /// Zoom sensitivity per point of wheel scroll: the distance scales by
 /// `exp(-scroll_y * this)` (scroll up moves the camera in). A typical wheel
 /// notch scrolls ~50 points, i.e. roughly ×0.78 per notch.
@@ -293,15 +317,29 @@ impl FemaApp {
         // open (and its "Save anyway" button would re-save the document).
         self.state.save_confirm = None;
 
-        let existing = self.state.case_path.clone();
-        let path = match existing {
+        let path = match self.state.case_path.clone() {
             Some(path) => path,
             None => match self.pick_save_path() {
                 Some(path) => path,
                 None => return, // dialog cancelled; document stays dirty
             },
         };
+        self.save_case_with_validation(path);
+    }
 
+    /// Runs the *save as* dialog unconditionally and saves to the chosen path
+    /// through the same before-save validation gate as [`Self::save_case_dialog`].
+    pub fn save_case_as_dialog(&mut self) {
+        self.state.save_confirm = None;
+        let Some(path) = self.pick_save_path() else {
+            return;
+        };
+        self.save_case_with_validation(path);
+    }
+
+    /// Validates the document and either saves to `path` or offers the
+    /// "Save anyway?" confirmation when validation has errors.
+    fn save_case_with_validation(&mut self, path: PathBuf) {
         let report = crate::panels::validation::run_validation(&self.state);
         let decision = crate::panels::validation::save_decision(&report);
         self.state.validation = Some(report);
@@ -448,6 +486,150 @@ impl FemaApp {
             format!("viewport export failed: {err:#}"),
         );
     }
+
+    /// Opens a recent case file from the toolbar menu and persists the
+    /// updated recent list on success.
+    fn open_recent_case(&mut self, path: &Path) {
+        if let Err(err) = open_case(&mut self.state, path) {
+            warn!(path = %path.display(), error = %err, "opening recent case failed");
+            self.state
+                .push_log(LogLevel::Error, "case", err.to_string());
+        } else {
+            persist_recent_files(&self.state);
+        }
+    }
+
+    /// Renders the top toolbar: open/save, case name, validation chip,
+    /// display-mode controls and the section-plane toggle.
+    fn toolbar_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Open…")
+                .on_hover_text("Open a case file (Ctrl+O).")
+                .clicked()
+            {
+                self.open_case_dialog();
+            }
+            let recent = self.state.recent_files.clone();
+            ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                ui.menu_button("Recent", |ui| {
+                    for path in recent {
+                        if ui.button(path.display().to_string()).clicked() {
+                            self.open_recent_case(&path);
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Open a recently used case file.");
+            });
+            if ui
+                .button("Save")
+                .on_hover_text("Save the case file (Ctrl+S).")
+                .clicked()
+            {
+                self.save_case_dialog();
+            }
+            if ui
+                .button("Save As…")
+                .on_hover_text("Save the case file to a new path.")
+                .clicked()
+            {
+                self.save_case_as_dialog();
+            }
+
+            ui.separator();
+            ui.label("Case name");
+            let mut name = self.state.case.case.name.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut name).desired_width(120.0))
+                .changed()
+            {
+                self.state.case.case.name = name;
+                self.state.dirty = true;
+                crate::panels::materials::refresh_validation(&mut self.state);
+            }
+
+            ui.separator();
+            let chip = {
+                let report = self.state.validation.as_ref();
+                let text = crate::panels::validation::chip_text(report);
+                let (errors, warnings) = report.map_or((0, 0), crate::panels::validation::counts);
+                let color = if errors > 0 {
+                    egui::Color32::RED
+                } else if warnings > 0 {
+                    egui::Color32::YELLOW
+                } else if report.is_some() {
+                    egui::Color32::GREEN
+                } else {
+                    ui.visuals().text_color()
+                };
+                egui::RichText::new(text).color(color)
+            };
+            if ui
+                .selectable_label(self.state.show_validation, chip)
+                .on_hover_text(
+                    "Show validation diagnostics and dependency status in the inspector.",
+                )
+                .clicked()
+            {
+                self.state.show_validation = !self.state.show_validation;
+            }
+
+            ui.separator();
+            ui.label("View");
+            let display = self.state.view.display;
+            let can_mesh = self.state.mesh.is_some() || self.state.geometry.is_some();
+            let can_result = self.state.results.is_some();
+            if ui
+                .selectable_label(display == DisplayMode::Geometry, "Geometry")
+                .clicked()
+            {
+                self.state.view.display = DisplayMode::Geometry;
+            }
+            if ui
+                .add_enabled(
+                    can_mesh,
+                    egui::Button::selectable(display == DisplayMode::Mesh, "Mesh"),
+                )
+                .on_disabled_hover_text("Import geometry or mesh first.")
+                .clicked()
+            {
+                self.state.view.display = DisplayMode::Mesh;
+            }
+            if ui
+                .add_enabled(
+                    can_result,
+                    egui::Button::selectable(display == DisplayMode::Result, "Result"),
+                )
+                .on_disabled_hover_text("Load results first.")
+                .clicked()
+            {
+                self.state.view.display = DisplayMode::Result;
+            }
+            ui.checkbox(&mut self.state.view.show_edges, "Edges");
+            ui.checkbox(&mut self.state.view.show_quality, "Quality");
+
+            ui.separator();
+            if ui
+                .selectable_label(self.state.section_open, "Section")
+                .on_hover_text("Show section-plane controls in the inspector.")
+                .clicked()
+            {
+                self.state.section_open = !self.state.section_open;
+                if self.state.section_open {
+                    self.state.show_validation = false;
+                }
+            }
+            if ui
+                .selectable_label(self.state.log_open, "Log")
+                .on_hover_text("Show or hide the log history drawer.")
+                .clicked()
+            {
+                self.state.log_open = !self.state.log_open;
+            }
+        });
+    }
 }
 
 impl Default for FemaApp {
@@ -525,38 +707,48 @@ impl eframe::App for FemaApp {
             ctx.request_repaint();
         }
 
-        // Right sidebar: model tree (panel bodies are filled by later tasks).
-        egui::Panel::right("fema_sidebar")
-            .resizable(true)
-            .default_size(280.0)
-            .show(ui, |ui| crate::panels::tree::show(ui, &mut self.state));
+        // Top toolbar: open/save, case name, validation status, display and
+        // section toggles. Kept outside the viewport so all panels stay
+        // top-level siblings and never nest.
+        let window_width = ui.available_width();
+        egui::Panel::top("fema_toolbar").show(ui, |ui| self.toolbar_ui(ui));
 
-        // Validation panel (M4-24): before-save validation display and
-        // dependency status, next to the model tree.
-        egui::Panel::right("fema_validation_panel")
-            .resizable(true)
-            .default_size(280.0)
+        // Bottom strip/drawer: job progress, Cancel, toast and log history.
+        // Collapsed by default (opens automatically on errors via push_log).
+        let log_open = self.state.log_open;
+        egui::Panel::bottom("fema_log_panel")
+            .resizable(log_open)
+            .default_size(if log_open { 180.0 } else { 36.0 })
+            .size_range(if log_open { 120.0..=320.0 } else { 32.0..=44.0 })
             .show(ui, |ui| {
-                crate::panels::validation::show(ui, &mut self.state)
+                ui.set_max_width(ui.available_width());
+                crate::panels::log::show(ui, &mut self.state);
             });
 
-        // Section-plane controls (M4-08): enable, origin sliders, normal
-        // presets. Changes bump scene_version inside the controls.
-        egui::Panel::right("fema_section_panel")
+        // Left sidebar: bounded, scrollable model tree.
+        let selection_before = self.state.tree_selection.clone();
+        egui::Panel::left(TREE_PANEL_ID)
             .resizable(true)
-            .default_size(260.0)
-            .show(ui, |ui| crate::section::show_controls(ui, &mut self.state));
+            .default_size(TREE_DEFAULT_WIDTH.min(tree_max_width(window_width)))
+            .size_range(TREE_MIN_WIDTH..=tree_max_width(window_width))
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                crate::panels::tree::show(ui, &mut self.state);
+            });
+        if self.state.tree_selection != selection_before {
+            self.state.show_validation = false;
+        }
 
-        // Bottom log panel (M4-16): job progress, cancel and log history.
-        egui::Panel::bottom("fema_log_panel")
+        // Right inspector: bounded panel hosting validation, optional section
+        // controls and the tree-selection-driven property editor.
+        egui::Panel::right(INSPECTOR_PANEL_ID)
             .resizable(true)
-            .default_size(160.0)
-            .show(ui, |ui| crate::panels::log::show(ui, &mut self.state));
+            .default_size(INSPECTOR_DEFAULT_WIDTH.min(inspector_max_width(window_width)))
+            .size_range(INSPECTOR_MIN_WIDTH..=inspector_max_width(window_width))
+            .show(ui, |ui| inspector_content(ui, &mut self.state));
 
-        // Central area: the tree-selection-driven property panel host
-        // (W10-1, `panels::properties`) docked on the right next to the
-        // viewport, and the offscreen wgpu render (M4-03) shown as an egui
-        // image in the remaining space. The GPU work happens inside
+        // Central viewport only (no nested panels): the offscreen wgpu render
+        // (M4-03) shown as an egui image. The GPU work happens inside
         // `Viewport::render` only when something changed; egui just repaints
         // the texture otherwise.
         let state = &mut self.state;
@@ -564,14 +756,6 @@ impl eframe::App for FemaApp {
         let anim = &mut self.viewcube_anim;
         let scene = &mut self.scene;
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::Panel::right("fema_properties_panel")
-                .resizable(true)
-                .default_size(320.0)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| crate::panels::properties::show(ui, state));
-                });
             show_viewport(ui, state, viewport, anim, scene);
         });
 
@@ -680,11 +864,20 @@ fn show_viewport(
             let response = ui.add(
                 egui::Image::from_texture((id, display_size)).sense(egui::Sense::click_and_drag()),
             );
+            let image_rect = response.rect;
 
-            // View-cube overlay (M4-06) on top of the rendered image; a
-            // clicked face returns the animation the app should store.
+            // View-cube overlay (M4-06) on top of the rendered image, anchored
+            // to the viewport image (not the central panel) so it never paints
+            // over the inspector. A clicked face returns the animation to
+            // store.
+            let has_content = scene
+                .built
+                .as_ref()
+                .is_some_and(|(_, data)| !data.positions.is_empty());
             let camera = state.view.camera;
-            if let Some(requested) = crate::viewcube::draw(ui, &camera, anim) {
+            if has_content
+                && let Some(requested) = crate::viewcube::draw(ui, &camera, anim, image_rect)
+            {
                 *anim = Some(requested);
             }
 
@@ -692,7 +885,6 @@ fn show_viewport(
             // Called after the view cube so the view cube's widgets have
             // registered their responses for this frame's hit-test; the
             // image response's rect is exactly the displayed texture.
-            let image_rect = response.rect;
             viewport_interaction(
                 &ctx,
                 state,
@@ -712,6 +904,11 @@ fn show_viewport(
             // controls. Painted in a foreground egui area after the view
             // cube so it neither steals viewport drags nor hides the cube.
             crate::panels::results::legend_overlay(&ctx, state, image_rect);
+
+            // Empty-document call to action, centered over the viewport image.
+            if state.geometry.is_none() && state.mesh.is_none() && state.results.is_none() {
+                empty_viewport_cta(&ctx, image_rect, state);
+            }
         }
         None => {
             ui.centered_and_justified(|ui| {
@@ -725,6 +922,61 @@ fn show_viewport(
                 });
             });
         }
+    }
+}
+
+/// Inspector body: validation, optional section controls, or the selected
+/// item's editor, scrolling vertically and constrained to the panel width.
+fn inspector_content(ui: &mut egui::Ui, state: &mut AppState) {
+    ui.set_max_width(ui.available_width());
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
+            if state.show_validation {
+                crate::panels::validation::show(ui, state);
+            } else {
+                if state.section_open {
+                    crate::section::show_controls(ui, state);
+                    ui.separator();
+                }
+                crate::panels::properties::show(ui, state);
+            }
+        });
+}
+
+/// Overlay call to action shown on an empty document: lets the user pick a
+/// geometry file without hunting through the inspector first.
+fn empty_viewport_cta(ctx: &egui::Context, viewport_rect: egui::Rect, state: &mut AppState) {
+    let mut choose = false;
+    egui::Area::new(egui::Id::unique("fema_empty_viewport_cta"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .fixed_pos(viewport_rect.center())
+        .movable(false)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(320.0);
+                ui.vertical_centered(|ui| {
+                    ui.strong("No geometry loaded");
+                    ui.label(
+                        egui::RichText::new("Choose a STEP, STL or MSH file to get started.")
+                            .small()
+                            .weak(),
+                    );
+                    if ui
+                        .button("Choose geometry…")
+                        .on_hover_text("Pick a STEP (.step/.stp), STL or MSH geometry file.")
+                        .clicked()
+                    {
+                        choose = true;
+                    }
+                });
+            });
+        });
+    if choose {
+        crate::panels::properties::choose_geometry_dialog(state);
     }
 }
 
@@ -1383,10 +1635,15 @@ fn capture_current_viewport(
 /// # Errors
 /// [`anyhow::Error`] when serialization or writing fails.
 pub fn save_case_to(state: &mut AppState, path: &Path) -> anyhow::Result<()> {
-    state
-        .case
-        .save(path)
+    // Keep the geometry path portable: an absolute path picked before the
+    // first save becomes relative to the case file's directory when possible.
+    let mut case = state.case.clone();
+    if let Some(dir) = path.parent() {
+        case.geometry.file = crate::panels::properties::relativize_path(&case.geometry.file, dir);
+    }
+    case.save(path)
         .map_err(|err| anyhow::anyhow!("saving case file {path:?} failed: {err}"))?;
+    state.case = case;
     state.case_path = Some(path.to_owned());
     state.dirty = false;
     push_recent(&mut state.recent_files, path);
@@ -1456,7 +1713,7 @@ pub fn run_with(case: Option<&Path>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::blank_case;
+    use crate::state::{TreeItem, blank_case};
 
     /// Writes a valid case TOML into a tempdir and returns its path.
     fn write_fixture_case(dir: &std::path::Path, name: &str) -> PathBuf {
@@ -2533,5 +2790,282 @@ mod tests {
             state.view.camera, expected,
             "the fit re-arms after the scene emptied"
         );
+    }
+
+    #[test]
+    fn save_case_to_relativizes_absolute_geometry_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let geometry = dir.path().join("part.msh");
+        std::fs::write(&geometry, "fixture").expect("write geometry fixture");
+        let mut state = AppState::for_tests();
+        state.case.geometry.file = geometry;
+        let case_path = dir.path().join("bracket.toml");
+
+        save_case_to(&mut state, &case_path).expect("save");
+
+        assert_eq!(
+            state.case.geometry.file,
+            PathBuf::from("part.msh"),
+            "saved state stores the geometry path relative to the case"
+        );
+        let loaded = fema_core::LoadedCase::load(&case_path).expect("reload saved case");
+        assert_eq!(loaded.case.geometry.file, PathBuf::from("part.msh"));
+    }
+
+    fn layout_fixture(selection: TreeItem, kind: fema_core::case::AnalysisKind) -> AppState {
+        use fema_core::case::{BcSpec, LoadSpec, MaterialAssignment};
+        use fema_core::groups::GroupDef;
+        use fema_core::material::MaterialRecord;
+
+        let mut state = AppState::for_tests();
+        state.case = blank_case();
+        state.case.case.analysis = kind;
+        state.case.groups.insert(
+            "long_group_name_that_would_expand_a_tree_row".to_owned(),
+            GroupDef {
+                faces: vec![1, 2, 3],
+                ..GroupDef::default()
+            },
+        );
+        state.case.groups.insert(
+            "body".to_owned(),
+            GroupDef {
+                volumes: vec![1],
+                ..GroupDef::default()
+            },
+        );
+        state.case.materials.push(MaterialAssignment {
+            name: "Very Long Material Name For Layout Testing".to_owned(),
+            groups: vec!["body".to_owned()],
+            orientation: None,
+            properties: MaterialRecord::default(),
+        });
+        state.case.bcs.push(BcSpec::Fixed {
+            group: "long_group_name_that_would_expand_a_tree_row".to_owned(),
+        });
+        state.case.loads.push(LoadSpec::Force {
+            group: "long_group_name_that_would_expand_a_tree_row".to_owned(),
+            vector: [0.0, 0.0, -1.0],
+        });
+        state.view.section = Some(crate::state::SectionPlane {
+            origin: [0.5, 0.5, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            enabled: true,
+        });
+        state.section_open = true;
+        state.tree_selection = selection;
+        state
+    }
+
+    #[test]
+    fn shell_layout_stays_bounded_across_selections_sizes_and_analysis_kinds() {
+        use fema_core::case::AnalysisKind;
+
+        let selections = [
+            TreeItem::None,
+            TreeItem::Group("long_group_name_that_would_expand_a_tree_row".to_owned()),
+            TreeItem::Material(0),
+            TreeItem::Bc(0),
+            TreeItem::Load(0),
+            TreeItem::Mesh,
+            TreeItem::Analysis,
+            TreeItem::Results,
+            TreeItem::Geometry,
+        ];
+        let kinds = [
+            AnalysisKind::StructuralStatic,
+            AnalysisKind::StructuralModal,
+            AnalysisKind::ThermalTransient,
+            AnalysisKind::CfdIncompressibleTransient,
+        ];
+        for (width, height) in [(1280.0_f32, 800.0_f32), (1600.0, 1000.0)] {
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height));
+            for kind in kinds {
+                for selection in &selections {
+                    let mut state = layout_fixture(selection.clone(), kind);
+                    let ctx = egui::Context::default();
+                    let mut previous: Option<(f32, f32, f32)> = None;
+                    for frame in 0..8 {
+                        let input = egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        };
+                        let mut tree_rect = egui::Rect::NOTHING;
+                        let mut inspector_rect = egui::Rect::NOTHING;
+                        let mut central_rect = egui::Rect::NOTHING;
+                        let output = ctx.run_ui(input, |ui| {
+                            egui::Panel::top("fema_toolbar").show(ui, |ui| {
+                                ui.label("Toolbar");
+                            });
+                            let log_open = state.log_open;
+                            egui::Panel::bottom("fema_log_panel")
+                                .resizable(log_open)
+                                .default_size(if log_open { 180.0 } else { 36.0 })
+                                .size_range(if log_open { 120.0..=320.0 } else { 32.0..=44.0 })
+                                .show(ui, |ui| {
+                                    ui.set_max_width(ui.available_width());
+                                    crate::panels::log::show(ui, &mut state);
+                                });
+                            let r = egui::Panel::left(TREE_PANEL_ID)
+                                .resizable(true)
+                                .default_size(TREE_DEFAULT_WIDTH.min(tree_max_width(width)))
+                                .size_range(TREE_MIN_WIDTH..=tree_max_width(width))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(ui.available_width());
+                                    crate::panels::tree::show(ui, &mut state);
+                                });
+                            tree_rect = r.response.rect;
+                            let r = egui::Panel::right(INSPECTOR_PANEL_ID)
+                                .resizable(true)
+                                .default_size(
+                                    INSPECTOR_DEFAULT_WIDTH.min(inspector_max_width(width)),
+                                )
+                                .size_range(INSPECTOR_MIN_WIDTH..=inspector_max_width(width))
+                                .show(ui, |ui| inspector_content(ui, &mut state));
+                            inspector_rect = r.response.rect;
+                            egui::CentralPanel::default().show(ui, |ui| {
+                                central_rect = ui.available_rect_before_wrap();
+                                let _ = ui.allocate_rect(central_rect, egui::Sense::hover());
+                            });
+                        });
+                        output.drop_without_applying_deltas();
+                        assert!(
+                            tree_rect.width() <= TREE_MAX_WIDTH + 0.5
+                                && tree_rect.width() >= TREE_MIN_WIDTH - 0.5,
+                            "tree width {} out of bounds for {selection:?} {kind:?} {width}px",
+                            tree_rect.width()
+                        );
+                        assert!(
+                            inspector_rect.width() <= INSPECTOR_MAX_WIDTH + 0.5
+                                && inspector_rect.width() >= INSPECTOR_MIN_WIDTH - 0.5,
+                            "inspector width {} out of bounds for {selection:?} {kind:?} {width}px",
+                            inspector_rect.width()
+                        );
+                        assert!(
+                            central_rect.width() >= width * 0.5 - 0.5,
+                            "viewport width {} below 50% of {width}px for {selection:?} {kind:?} (tree {}, inspector {})",
+                            central_rect.width(),
+                            tree_rect.width(),
+                            inspector_rect.width()
+                        );
+                        assert!(
+                            central_rect.left() >= tree_rect.right() - 0.5
+                                && central_rect.right() <= inspector_rect.left() + 0.5,
+                            "viewport overlaps panels: central={central_rect:?} tree={tree_rect:?} inspector={inspector_rect:?}"
+                        );
+                        let current = (
+                            tree_rect.width(),
+                            inspector_rect.width(),
+                            central_rect.width(),
+                        );
+                        if frame >= 2
+                            && let Some(prev) = previous
+                        {
+                            assert!(
+                                (current.0 - prev.0).abs() <= 0.5
+                                    && (current.1 - prev.1).abs() <= 0.5
+                                    && (current.2 - prev.2).abs() <= 0.5,
+                                "layout ratcheted on frame {frame} for {selection:?} {kind:?}: {prev:?} -> {current:?}"
+                            );
+                        }
+                        previous = Some(current);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_combo_popup_does_not_grow_panels() {
+        use egui::{Event, PointerButton};
+        use fema_core::case::AnalysisKind;
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut state = layout_fixture(TreeItem::Analysis, AnalysisKind::ThermalTransient);
+        state.section_open = false;
+        let mut combo_rect = egui::Rect::NOTHING;
+        let mut selected = 0_usize;
+        let mut saw_popup = false;
+        for frame in 0..10 {
+            let events = match frame {
+                2 => vec![
+                    Event::PointerMoved(combo_rect.center()),
+                    Event::PointerButton {
+                        pos: combo_rect.center(),
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                3 => vec![Event::PointerButton {
+                    pos: combo_rect.center(),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                _ => Vec::new(),
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut tree_rect = egui::Rect::NOTHING;
+            let mut inspector_rect = egui::Rect::NOTHING;
+            let mut central_rect = egui::Rect::NOTHING;
+            let output = ctx.run_ui(input, |ui| {
+                let window_width = 1280.0_f32;
+                let r = egui::Panel::left(TREE_PANEL_ID)
+                    .resizable(true)
+                    .default_size(TREE_DEFAULT_WIDTH.min(tree_max_width(window_width)))
+                    .size_range(TREE_MIN_WIDTH..=tree_max_width(window_width))
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
+                        crate::panels::tree::show(ui, &mut state);
+                    });
+                tree_rect = r.response.rect;
+                let r = egui::Panel::right(INSPECTOR_PANEL_ID)
+                    .resizable(true)
+                    .default_size(INSPECTOR_DEFAULT_WIDTH.min(inspector_max_width(window_width)))
+                    .size_range(INSPECTOR_MIN_WIDTH..=inspector_max_width(window_width))
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
+                        let combo = egui::ComboBox::from_id_salt("layout_test_combo")
+                            .selected_text(format!("selection {selected}"))
+                            .show_ui(ui, |ui| {
+                                for i in 0..5 {
+                                    let label = format!("a long option label number {i}");
+                                    if ui.selectable_label(i == selected, label).clicked() {
+                                        selected = i;
+                                    }
+                                }
+                            });
+                        combo_rect = combo.response.rect;
+                    });
+                inspector_rect = r.response.rect;
+                egui::CentralPanel::default().show(ui, |ui| {
+                    central_rect = ui.available_rect_before_wrap();
+                    let _ = ui.allocate_rect(central_rect, egui::Sense::hover());
+                });
+            });
+            if frame >= 4 {
+                let mut texts = Vec::new();
+                for clipped in &output.shapes {
+                    crate::panels::common::collect_texts(&clipped.shape, &mut texts);
+                }
+                if texts
+                    .iter()
+                    .any(|text| text == "a long option label number 1")
+                {
+                    saw_popup = true;
+                }
+            }
+            output.drop_without_applying_deltas();
+            assert!(tree_rect.width() <= TREE_MAX_WIDTH + 0.5);
+            assert!(inspector_rect.width() <= INSPECTOR_MAX_WIDTH + 0.5);
+            assert!(central_rect.width() >= 640.0 - 0.5);
+        }
+        assert!(saw_popup, "combo popup was opened during the test");
     }
 }

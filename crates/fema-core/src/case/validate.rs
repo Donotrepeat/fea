@@ -938,6 +938,30 @@ impl Validator<'_, '_> {
                 format!("threads = {threads} must be >= 1"),
             );
         }
+        if let Some(max_memory_mb) = self.case.solver.max_memory_mb
+            && max_memory_mb < 16
+        {
+            self.error(
+                "solver.max_memory_mb",
+                format!("max_memory_mb = {max_memory_mb} must be >= 16 (MiB)"),
+            );
+        }
+        if let Some(tolerance) = self.case.solver.pcg_tolerance
+            && (!tolerance.is_finite() || tolerance <= 0.0)
+        {
+            self.error(
+                "solver.pcg_tolerance",
+                format!("pcg_tolerance = {tolerance} must be finite and > 0"),
+            );
+        }
+        if let Some(max_iterations) = self.case.solver.pcg_max_iterations
+            && max_iterations < 1
+        {
+            self.error(
+                "solver.pcg_max_iterations",
+                format!("pcg_max_iterations = {max_iterations} must be >= 1"),
+            );
+        }
     }
 }
 

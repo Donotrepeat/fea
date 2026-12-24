@@ -20,6 +20,8 @@ pub mod structural;
 
 pub mod thermal;
 
+pub mod worker;
+
 pub use error::PipelineError;
 
 pub use options::{RunOptions, StopAfter};
@@ -30,3 +32,8 @@ pub use report_stage::{
 };
 
 pub use stages::{RunOutcome, run, run_loaded};
+
+pub use worker::{
+    PROTOCOL_VERSION, REQUEST_ENV, WORKER_ENV, WorkerMessage, WorkerRequest, WorkerResult,
+    run_from_env, run_worker_request, write_request,
+};

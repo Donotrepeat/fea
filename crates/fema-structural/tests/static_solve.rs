@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use approx::assert_relative_eq;
 use fema_core::assign::resolve_materials;
-use fema_core::case::{BcSpec, Case, Dof, LoadSpec};
+use fema_core::case::{BcSpec, Case, Dof, LoadSpec, SolverMethod};
 use fema_core::fem_input::FemInput;
 use fema_core::groups::resolve_groups;
 use fema_core::material::MaterialLibrary;
@@ -189,4 +189,68 @@ fn cancelled_token_aborts_the_solve() {
         matches!(error, StructuralError::Cancelled(_)),
         "expected Cancelled, got: {error}"
     );
+}
+
+/// PCG produces the same patch-test displacement field as direct Cholesky.
+#[test]
+fn pcg_solver_matches_direct_patch_test() {
+    let (mut case, mesh) = uniaxial_input();
+    let direct_case = case.clone();
+    let direct_input = fem_input(&direct_case, &mesh);
+    let ctx = RunContext::new_silent();
+    let (_, direct) = solve_static(&direct_input, &ctx).expect("direct solves");
+
+    case.solver.method = Some(SolverMethod::Pcg);
+    case.solver.pcg_tolerance = Some(1.0e-12);
+    case.solver.pcg_max_iterations = Some(5000);
+    let input = fem_input(&case, &mesh);
+    let (_, pcg) = solve_static(&input, &ctx).expect("PCG solves");
+    assert_eq!(pcg.stats.n_eq, direct.stats.n_eq);
+    assert_eq!(pcg.stats.factor_s, 0.0, "PCG has no factorization time");
+    for (a, b) in pcg.displacement.iter().zip(&direct.displacement) {
+        for axis in 0..3 {
+            assert_relative_eq!(a[axis], b[axis], epsilon = 1.0e-11, max_relative = 1.0e-6);
+        }
+    }
+}
+
+/// `auto` picks PCG when the explicit memory budget is smaller than the
+/// direct-factor estimate, and still matches the direct solution.
+#[test]
+fn auto_falls_back_to_pcg_when_budget_is_small() {
+    let (mut case, mesh) = uniaxial_input();
+    let direct_case = case.clone();
+    let direct_input = fem_input(&direct_case, &mesh);
+    let ctx = RunContext::new_silent();
+    let (_, direct) = solve_static(&direct_input, &ctx).expect("direct solves");
+
+    case.solver.method = None; // auto
+    case.solver.max_memory_mb = Some(1);
+    case.solver.pcg_tolerance = Some(1.0e-12);
+    case.solver.pcg_max_iterations = Some(5000);
+    let input = fem_input(&case, &mesh);
+    let (_, auto) = solve_static(&input, &ctx).expect("auto falls back to PCG");
+    assert_eq!(auto.stats.factor_s, 0.0, "auto selected PCG");
+    assert!(auto.stats.solve_s > 0.0);
+    for (a, b) in auto.displacement.iter().zip(&direct.displacement) {
+        for axis in 0..3 {
+            assert_relative_eq!(a[axis], b[axis], epsilon = 1.0e-11, max_relative = 1.0e-6);
+        }
+    }
+}
+
+/// Explicit `direct` refuses a solve whose factor estimate exceeds the
+/// budget with a clear memory-budget error.
+#[test]
+fn direct_with_small_budget_is_refused() {
+    let (mut case, mesh) = uniaxial_input();
+    case.solver.method = Some(SolverMethod::Direct);
+    case.solver.max_memory_mb = Some(1);
+    let input = fem_input(&case, &mesh);
+    let ctx = RunContext::new_silent();
+    let err = solve_static(&input, &ctx).expect_err("budget too small for direct");
+    match err {
+        StructuralError::Solver(fema_fem::SolverError::MemoryBudget { .. }) => {}
+        other => panic!("expected MemoryBudget, got {other:?}"),
+    }
 }

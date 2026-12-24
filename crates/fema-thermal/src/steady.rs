@@ -56,7 +56,7 @@ use fema_fem::dofmap::DofMap;
 use fema_fem::error::FemError;
 use fema_fem::geometry::gather;
 use fema_fem::pattern::SpMat;
-use fema_fem::solver::{FactorKind, SolverError, SparseFactor};
+use fema_fem::solver::{LinearMethod, SolverError, SpdSolveOptions, solve_spd_system};
 use fema_post::summary::SolveStats;
 use nalgebra::SMatrix;
 use tracing::{debug, info};
@@ -232,7 +232,7 @@ pub fn solve_steady(
     let (newton_iterations, temperature);
     if !has_radiation {
         newton_iterations = 0;
-        temperature = linear_solve(&matrix, rhs, dofmap, &mut stats, ctx)?;
+        temperature = linear_solve(&matrix, rhs, dofmap, &mut stats, ctx, &input.case.solver)?;
     } else {
         (newton_iterations, temperature) = newton_solve(
             input,
@@ -279,21 +279,28 @@ pub fn solve_steady(
 /// §9.5), then expansion back to nodal temperatures.
 fn linear_solve(
     matrix: &SpMat,
-    mut rhs: Vec<f64>,
+    rhs: Vec<f64>,
     dofmap: &DofMap,
     stats: &mut SolveStats,
     ctx: &RunContext,
+    solver_spec: &fema_core::case::SolverSpec,
 ) -> Result<Vec<f64>, ThermalError> {
     ctx.stage(Stage::Solve, || -> Result<Vec<f64>, ThermalError> {
-        let factor_start = Instant::now();
-        let factor =
-            SparseFactor::factorize(matrix, FactorKind::Spd).map_err(not_positive_definite)?;
-        stats.factor_s += factor_start.elapsed().as_secs_f64();
-
-        let solve_start = Instant::now();
-        factor.solve_in_place(&mut rhs);
-        stats.solve_s += solve_start.elapsed().as_secs_f64();
-        Ok(dofmap.expand(&rhs))
+        let opts = SpdSolveOptions::from_solver_spec(solver_spec);
+        let start = Instant::now();
+        let outcome = solve_spd_system(matrix, rhs, &opts, &ctx.cancel, &mut |_, _| {})
+            .map_err(not_positive_definite)?;
+        let elapsed = start.elapsed().as_secs_f64();
+        match outcome.method_used {
+            LinearMethod::Direct => stats.factor_s += elapsed,
+            LinearMethod::Pcg => stats.solve_s += elapsed,
+        }
+        debug!(
+            method = outcome.method_used.label(),
+            pcg_iterations = outcome.pcg_stats.map(|s| s.iterations),
+            "thermal linear solve finished"
+        );
+        Ok(dofmap.expand(&outcome.solution))
     })
 }
 
@@ -326,7 +333,7 @@ fn newton_solve(
     rad_prepared: &[RadFace],
     ambient_pool: &[f64],
     matrix: SpMat,
-    mut rhs: Vec<f64>,
+    rhs: Vec<f64>,
     load_eq: &[f64],
     stats: &mut SolveStats,
 ) -> Result<(u32, Vec<f64>), ThermalError> {
@@ -348,25 +355,30 @@ fn newton_solve(
     // falls back to the BC-average guess, because K + J_rad(T) is SPD even
     // when K alone is not.
     let guess_start = Instant::now();
-    let factor_result = SparseFactor::factorize(&matrix, FactorKind::Spd);
-    stats.factor_s += guess_start.elapsed().as_secs_f64();
-    let mut t_cur = match factor_result {
-        Ok(factor) => {
-            let solve_start = Instant::now();
-            factor.solve_in_place(&mut rhs);
-            stats.solve_s += solve_start.elapsed().as_secs_f64();
-            debug!("linear ε = 0 initial guess solved");
-            dofmap.expand(&rhs)
-        }
-        Err(SolverError::NotPositiveDefinite) => {
+    let solve_opts = SpdSolveOptions::from_solver_spec(&input.case.solver);
+    let guess = solve_spd_system(&matrix, rhs, &solve_opts, &ctx.cancel, &mut |_, _| {});
+    let guess_elapsed = guess_start.elapsed().as_secs_f64();
+    let mut t_cur = match guess {
+        Ok(outcome) => {
+            match outcome.method_used {
+                LinearMethod::Direct => stats.factor_s += guess_elapsed,
+                LinearMethod::Pcg => stats.solve_s += guess_elapsed,
+            }
             debug!(
-                "linear ε = 0 system is singular (no prescribed temperature \
-                 and no convection BC); starting Newton from the BC-average \
-                 guess"
+                method = outcome.method_used.label(),
+                "linear ε = 0 initial guess solved"
+            );
+            dofmap.expand(&outcome.solution)
+        }
+        Err(SolverError::NotPositiveDefinite | SolverError::NotConverged { .. }) => {
+            debug!(
+                "linear ε = 0 system is singular or not solvable (no prescribed \
+                 temperature and no convection BC); starting Newton from the \
+                 BC-average guess"
             );
             initial_guess(dofmap, ambient_pool)
         }
-        Err(other) => return Err(other.into()),
+        Err(other) => return Err(map_solver_cancel(other)),
     };
 
     // ---- Newton iterations, reusing ONE sparsity pattern. Every iteration
@@ -441,16 +453,22 @@ fn newton_solve(
         }
         stats.assemble_s += assemble_start.elapsed().as_secs_f64();
 
-        let factor_start = Instant::now();
-        let factor = SparseFactor::factorize(&system.matrix, FactorKind::Spd)
-            .map_err(|err| newton_not_positive_definite(err, newton_iterations + 1))?;
-        stats.factor_s += factor_start.elapsed().as_secs_f64();
-
         let solve_start = Instant::now();
-        factor.solve_in_place(&mut rhs_newton);
-        stats.solve_s += solve_start.elapsed().as_secs_f64();
+        let outcome = solve_spd_system(
+            &system.matrix,
+            rhs_newton,
+            &solve_opts,
+            &ctx.cancel,
+            &mut |_, _| {},
+        )
+        .map_err(|err| newton_not_positive_definite(err, newton_iterations + 1))?;
+        let solve_elapsed = solve_start.elapsed().as_secs_f64();
+        match outcome.method_used {
+            LinearMethod::Direct => stats.factor_s += solve_elapsed,
+            LinearMethod::Pcg => stats.solve_s += solve_elapsed,
+        }
 
-        let t_new = dofmap.expand(&rhs_newton);
+        let t_new = dofmap.expand(&outcome.solution);
         let t_scale = t_cur.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
         let delta_t = t_new
             .iter()
@@ -570,6 +588,14 @@ fn not_positive_definite(err: SolverError) -> ThermalError {
         SolverError::NotPositiveDefinite => {
             ThermalError::Underconstrained(UNDERCONSTRAINED_HINT.to_owned())
         }
+        SolverError::Cancelled(cancelled) => ThermalError::Cancelled(cancelled),
+        other => other.into(),
+    }
+}
+
+fn map_solver_cancel(err: SolverError) -> ThermalError {
+    match err {
+        SolverError::Cancelled(cancelled) => ThermalError::Cancelled(cancelled),
         other => other.into(),
     }
 }
@@ -586,6 +612,7 @@ fn not_positive_definite(err: SolverError) -> ThermalError {
 /// unchanged.
 fn newton_not_positive_definite(err: SolverError, iteration: u32) -> ThermalError {
     match err {
+        SolverError::Cancelled(cancelled) => ThermalError::Cancelled(cancelled),
         SolverError::NotPositiveDefinite => ThermalError::Solver(SolverError::Other(format!(
             "newton iteration {iteration}: K + J_rad is not positive definite — either a \
              non-finite temperature poisoned the radiation tangent, or a disconnected \
@@ -784,6 +811,51 @@ mod tests {
     /// Acceptance (2): a small block with convection + radiation — Newton
     /// converges in ≤ 5 iterations, and turning ε = 0 reproduces the linear
     /// (no-radiation-BC) answer to 1e-10 while cooling the block.
+    #[test]
+    fn pcg_steady_matches_direct_linear_solution() {
+        let make = || {
+            thermal_input(
+                BoxMeshSpec {
+                    min: [0.0, 0.0, 0.0],
+                    max: [0.1, 1.0, 1.0],
+                    divisions: [8, 1, 1],
+                },
+                &[
+                    ("hot", face_group(&[face::XMIN])),
+                    ("cold", face_group(&[face::XMAX])),
+                ],
+                vec![
+                    BcSpec::Temperature {
+                        group: "hot".to_owned(),
+                        value: 400.0,
+                    },
+                    BcSpec::Temperature {
+                        group: "cold".to_owned(),
+                        value: 300.0,
+                    },
+                ],
+                Vec::new(),
+                50.0,
+                None,
+            )
+        };
+        let ctx = RunContext::new_silent();
+        let direct_input = make();
+        let (_, direct) = solve_steady(&direct_input, &ctx).expect("direct steady");
+        let base = make();
+        let mut case = (*base.case).clone();
+        case.solver.method = Some(fema_core::case::SolverMethod::Pcg);
+        case.solver.pcg_tolerance = Some(1.0e-12);
+        case.solver.pcg_max_iterations = Some(5000);
+        let case: &'static fema_core::case::Case = Box::leak(Box::new(case));
+        let pcg_input = FemInput::new(case, base.mesh, base.groups, base.materials);
+        let (_, pcg) = solve_steady(&pcg_input, &ctx).expect("PCG steady");
+        assert_eq!(pcg.stats.factor_s, 0.0);
+        for (a, b) in pcg.temperature.iter().zip(&direct.temperature) {
+            assert_abs_diff_eq!(a, b, epsilon = 1.0e-6);
+        }
+    }
+
     #[test]
     fn convection_plus_radiation_converges_and_epsilon_zero_matches_linear() {
         const K: f64 = 50.0;

@@ -1050,7 +1050,7 @@ mod tests {
             vec![(7, record.values.clone())]
         );
         assert!(
-            state.log.iter().any(|line| line.source == "cfd"
+            state.log.iter().any(|line| line.source == "solver"
                 && line.text.contains("iteration 7")
                 && line.text.contains("Ux")),
             "residual event is streamed to the log: {:?}",

@@ -357,9 +357,10 @@ fn mesh_label(state: &AppState) -> String {
 // egui rendering
 // ---------------------------------------------------------------------------
 
-/// Renders the model tree (right-hand navigation of the case document).
+/// Renders the model tree (left-hand navigation of the case document).
 pub fn show(ui: &mut Ui, state: &mut AppState) {
     handle_delete_key(ui, state);
+    ui.set_max_width(ui.available_width());
 
     ui.heading("Model tree");
     ui.add_space(4.0);
@@ -397,36 +398,64 @@ fn selection_in_section(state: &AppState, matches: impl Fn(&TreeItem) -> bool) -
     matches(&state.tree_selection)
 }
 
-/// A single selectable row: label filling the width plus an optional delete
-/// button. Clicking the label selects the item.
+/// A single selectable row: a width-filling truncated label plus an optional
+/// delete button aligned to the right edge.
+///
+/// The delete button is allocated first in a right-to-left layout and the
+/// label fills the remaining width, so rows can never request more width than
+/// the panel provides (a justified row grew the panel every frame).
 fn selectable_row(ui: &mut Ui, state: &mut AppState, item: &TreeItem, deletable: bool) {
-    ui.horizontal_top(|ui| {
-        let selected = &state.tree_selection == item;
-        let label = item_label(state, item).unwrap_or_else(|| "<missing>".to_owned());
-        let response = ui
-            .with_layout(
-                egui::Layout::left_to_right(egui::Align::Center).with_main_justify(true),
-                |ui| ui.selectable_label(selected, &label),
-            )
-            .inner;
-        if response.clicked() {
-            if let TreeItem::Group(name) = item {
-                // M4-11: selecting a group highlights its faces (documented
-                // v1 behaviour: the group's faces replace selection.faces).
-                crate::panels::groups::select_group(state, name);
-            } else {
-                state.tree_selection = item.clone();
-            }
-        }
+    let selected = &state.tree_selection == item;
+    let label = item_label(state, item).unwrap_or_else(|| "<missing>".to_owned());
+    let mut clicked = false;
+    let mut remove = false;
+    ui.horizontal(|ui| {
         if deletable {
-            let delete = ui.small_button("✕");
-            if delete.clicked() {
-                remove_item(state, item);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let delete = ui.small_button("✕").on_hover_text(
+                    "Delete this entry (no undo in v1; validation happens before save)",
+                );
+                if delete.clicked() {
+                    remove = true;
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let width = ui.available_width();
+                    let response = ui
+                        .add_sized(
+                            [width, ui.spacing().interact_size.y],
+                            egui::Button::selectable(selected, &label).truncate(),
+                        )
+                        .on_hover_text(&label);
+                    if response.clicked() {
+                        clicked = true;
+                    }
+                });
+            });
+        } else {
+            let width = ui.available_width();
+            let response = ui
+                .add_sized(
+                    [width, ui.spacing().interact_size.y],
+                    egui::Button::selectable(selected, &label).truncate(),
+                )
+                .on_hover_text(&label);
+            if response.clicked() {
+                clicked = true;
             }
-            delete
-                .on_hover_text("Delete this entry (no undo in v1; validation happens before save)");
         }
     });
+    if remove {
+        remove_item(state, item);
+    } else if clicked {
+        if let TreeItem::Group(name) = item {
+            // M4-11: selecting a group highlights its faces (documented
+            // v1 behaviour: the group's faces replace selection.faces).
+            crate::panels::groups::select_group(state, name);
+        } else {
+            state.tree_selection = item.clone();
+        }
+        state.show_validation = false;
+    }
 }
 
 /// The `[geometry]` section: the geometry file.
@@ -445,6 +474,7 @@ fn geometry_section(ui: &mut Ui, state: &mut AppState) {
         });
     if response.header_response.clicked() {
         state.tree_selection = TreeItem::Geometry;
+        state.show_validation = false;
     }
 }
 
@@ -474,6 +504,7 @@ fn groups_section(ui: &mut Ui, state: &mut AppState) {
         // clicking the Groups header opens the group editor without replacing
         // the viewport selection or forcing a particular group highlight.
         state.tree_selection = TreeItem::None;
+        state.show_validation = false;
     }
 }
 
@@ -492,6 +523,7 @@ fn add_group_button(ui: &mut Ui, state: &mut AppState) {
     };
     if response.clicked() {
         let _ = add_group_from_selection(state); // None when the selection emptied meanwhile
+        state.show_validation = false;
     }
 }
 
@@ -515,6 +547,7 @@ fn materials_section(ui: &mut Ui, state: &mut AppState) {
             for name in names {
                 if ui.button(&name).clicked() {
                     add_material_from_library(state, &name);
+                    state.show_validation = false;
                     ui.close();
                 }
             }
@@ -545,6 +578,7 @@ fn bcs_section(ui: &mut Ui, state: &mut AppState) {
             );
             if response.clicked() {
                 add_bc(state);
+                state.show_validation = false;
             }
             for index in 0..state.case.bcs.len() {
                 selectable_row(ui, state, &TreeItem::Bc(index), true);
@@ -574,6 +608,7 @@ fn loads_section(ui: &mut Ui, state: &mut AppState) {
             );
             if response.clicked() {
                 add_load(state);
+                state.show_validation = false;
             }
             for index in 0..state.case.loads.len() {
                 selectable_row(ui, state, &TreeItem::Load(index), true);
@@ -595,6 +630,7 @@ fn mesh_section(ui: &mut Ui, state: &mut AppState) {
         });
     if response.header_response.clicked() {
         state.tree_selection = TreeItem::Mesh;
+        state.show_validation = false;
     }
 }
 
@@ -609,6 +645,7 @@ fn analysis_section(ui: &mut Ui, state: &mut AppState) {
         });
     if response.header_response.clicked() {
         state.tree_selection = TreeItem::Analysis;
+        state.show_validation = false;
     }
 }
 
@@ -625,6 +662,7 @@ fn results_section(ui: &mut Ui, state: &mut AppState) {
         });
     if response.header_response.clicked() {
         state.tree_selection = TreeItem::Results;
+        state.show_validation = false;
     }
 }
 

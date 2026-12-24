@@ -410,6 +410,44 @@ pub fn spmv(a: &SpMat, x: &[f64], y: &mut [f64]) {
     }
 }
 
+/// Row-parallel sparse matrix-vector product for a **symmetric** matrix.
+///
+/// The assembled FEM matrices store the full symmetric pattern, so the CSC
+/// column arrays are also a valid CSR row representation (row `i` equals
+/// column `i`). Each output entry is therefore computed independently with
+/// no atomics. Falls back to [`spmv`] for small matrices.
+pub fn spmv_symmetric_parallel(a: &SpMat, x: &[f64], y: &mut [f64]) {
+    assert_eq!(
+        x.len(),
+        a.ncols(),
+        "x has wrong length: expected {} (matrix columns), got {}",
+        a.ncols(),
+        x.len()
+    );
+    assert_eq!(
+        y.len(),
+        a.nrows(),
+        "y has wrong length: expected {} (matrix rows), got {}",
+        a.nrows(),
+        y.len()
+    );
+    let n = a.nrows();
+    if n < 4096 {
+        spmv(a, x, y);
+        return;
+    }
+    let (symbolic, values) = a.parts();
+    let col_ptr = symbolic.col_ptr();
+    let row_idx = symbolic.row_idx();
+    y.par_iter_mut().enumerate().for_each(|(row, slot)| {
+        let mut sum = 0.0_f64;
+        for k in col_ptr[row]..col_ptr[row + 1] {
+            sum += values[k] * x[row_idx[k]];
+        }
+        *slot = sum;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use approx::assert_relative_eq;
@@ -756,5 +794,30 @@ mod tests {
         let system = bar_system(0.0);
         let mut y = vec![0.0; 3];
         spmv(&system.matrix, &[1.0, 2.0], &mut y);
+    }
+
+    /// The row-parallel symmetric product (used by PCG for large systems)
+    /// matches the serial CSC reference on a matrix above its parallel
+    /// threshold.
+    #[test]
+    fn spmv_symmetric_parallel_matches_serial() {
+        let n = 5000usize;
+        let mut triplets: Vec<faer::sparse::Triplet<usize, usize, f64>> = Vec::new();
+        for i in 0..n {
+            triplets.push(faer::sparse::Triplet::new(i, i, 2.0));
+            if i > 0 {
+                triplets.push(faer::sparse::Triplet::new(i, i - 1, -1.0));
+                triplets.push(faer::sparse::Triplet::new(i - 1, i, -1.0));
+            }
+        }
+        let a = SpMat::try_new_from_triplets(n, n, &triplets).expect("tridiagonal matrix");
+        let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin()).collect();
+        let mut y_serial = vec![0.0; n];
+        let mut y_parallel = vec![0.0; n];
+        spmv(&a, &x, &mut y_serial);
+        spmv_symmetric_parallel(&a, &x, &mut y_parallel);
+        for (serial, parallel) in y_serial.iter().zip(&y_parallel) {
+            assert_relative_eq!(serial, parallel, epsilon = 1e-12);
+        }
     }
 }

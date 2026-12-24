@@ -20,26 +20,53 @@ use fema_core::progress::LogLevel;
 
 use crate::state::{AppState, LogLine};
 
-/// Renders the job progress controls and the bounded log history.
+/// Renders the log panel: an always-visible header strip (toggle, validation
+/// chip, active job with Cancel, toast) and the bounded log history when the
+/// drawer is open.
 pub fn show(ui: &mut Ui, state: &mut AppState) {
     let crate::state::AppState {
         validation,
         jobs,
         log,
         log_auto_scroll,
+        log_open,
         ..
     } = state;
 
     ui.horizontal(|ui| {
-        ui.heading("Log");
-        // Validation status chip (M4-24): the state of the last case validation.
-        ui.label(
-            egui::RichText::new(crate::panels::validation::chip_text(validation.as_ref())).small(),
-        );
+        let toggle = if *log_open { "Hide log" } else { "Show log" };
+        if ui
+            .small_button(toggle)
+            .on_hover_text("Toggle the log history drawer.")
+            .clicked()
+        {
+            *log_open = !*log_open;
+        }
+        ui.strong("Log");
+        let chip = crate::panels::validation::chip_text(validation.as_ref());
+        let (errors, warnings) = validation
+            .as_ref()
+            .map_or((0, 0), crate::panels::validation::counts);
+        let mut label = egui::RichText::new(chip).small();
+        if errors > 0 {
+            label = label.color(egui::Color32::RED);
+        } else if warnings > 0 {
+            label = label.color(egui::Color32::YELLOW);
+        } else if validation.is_some() {
+            label = label.color(egui::Color32::GREEN);
+        }
+        ui.label(label);
+
         if let Some(kind) = jobs.kind {
             ui.separator();
             ui.spinner();
-            ui.label(format!("{} job", kind.label()));
+            let progress = jobs.progress.as_ref().map_or_else(
+                || format!("{} job", kind.label()),
+                |(message, fraction)| {
+                    format!("{} — {message} ({:.0}%)", kind.label(), fraction * 100.0)
+                },
+            );
+            ui.label(progress);
             let cancelling = jobs.cancel.is_cancelled();
             let button = if cancelling {
                 egui::Button::new("Cancelling...")
@@ -50,47 +77,55 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                 jobs.cancel();
             }
         }
+        if let Some(toast) = jobs.toast.as_deref() {
+            ui.colored_label(egui::Color32::YELLOW, format!("⚠ {toast}"));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(format_log(log));
+            if *log_open {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(format_log(log));
+                }
+                ui.checkbox(log_auto_scroll, "Auto-scroll");
             }
-            ui.checkbox(log_auto_scroll, "Auto-scroll");
         });
     });
 
-    if jobs.is_busy()
-        && let Some((message, fraction)) = &jobs.progress
-    {
-        ui.horizontal(|ui| {
-            ui.label(message);
-            ui.add(
-                egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
-                    .desired_width(140.0)
-                    .show_percentage(),
-            );
-        });
-    }
+    if *log_open {
+        if jobs.is_busy()
+            && let Some((message, fraction)) = &jobs.progress
+        {
+            ui.horizontal(|ui| {
+                ui.label(message);
+                ui.add(
+                    egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                        .desired_width(140.0)
+                        .show_percentage(),
+                );
+            });
+        }
 
-    if let Some(toast) = jobs.toast.clone() {
-        ui.horizontal(|ui| {
-            ui.colored_label(egui::Color32::YELLOW, format!("⚠ {toast}"));
-            if ui.small_button("Dismiss").clicked() {
-                jobs.toast = None;
-            }
-        });
-    }
-
-    ui.separator();
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .stick_to_bottom(*log_auto_scroll)
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                for line in log.iter() {
-                    ui.label(line_text(line));
+        if let Some(toast) = jobs.toast.clone() {
+            ui.horizontal(|ui| {
+                ui.colored_label(egui::Color32::YELLOW, format!("⚠ {toast}"));
+                if ui.small_button("Dismiss").clicked() {
+                    jobs.toast = None;
                 }
             });
-        });
+        }
+
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .stick_to_bottom(*log_auto_scroll)
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    for line in log.iter() {
+                        ui.label(line_text(line));
+                    }
+                });
+            });
+    }
 }
 
 /// Formats the log history as plain text for the Copy button (one
@@ -155,6 +190,16 @@ mod tests {
             format!("line {}", MAX_LOG_LINES + 6)
         );
         assert!(state.log_auto_scroll, "auto-scroll defaults to on");
+    }
+
+    #[test]
+    fn log_drawer_stays_collapsed_until_an_error_is_logged() {
+        let mut state = AppState::for_tests();
+        assert!(!state.log_open);
+        state.push_log(LogLevel::Warn, "test", "careful");
+        assert!(!state.log_open, "warnings keep the drawer collapsed");
+        state.push_log(LogLevel::Error, "test", "boom");
+        assert!(state.log_open, "errors expand the log drawer automatically");
     }
 
     #[test]

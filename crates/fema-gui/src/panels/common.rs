@@ -92,6 +92,8 @@ pub(crate) fn combo<T: Copy + PartialEq>(
         .map_or("", |(_, label)| label);
     let mut picked = None;
     egui::ComboBox::from_id_salt(id)
+        .width((ui.available_width() - 8.0).clamp(80.0, 200.0))
+        .truncate()
         .selected_text(selected)
         .show_ui(ui, |ui| {
             for (value, label) in options {

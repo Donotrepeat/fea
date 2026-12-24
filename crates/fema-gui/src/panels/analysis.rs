@@ -59,8 +59,8 @@ use egui::emath::Numeric;
 
 use fema_core::case::{
     AnalysisKind, Case, CfdMeshSpec, CfdSpec, Diagnostic, DomainSpec, FlowType, FluidProperties,
-    ModalSpec, Physics, ReferenceSpec, RefinementRegion, Severity, TimeScheme, TimeSpec,
-    TurbulenceModel, ValidationReport,
+    ModalSpec, Physics, ReferenceSpec, RefinementRegion, Severity, SolverMethod, TimeScheme,
+    TimeSpec, TurbulenceModel, ValidationReport,
 };
 use fema_core::ids::Vec3;
 use fema_core::progress::LogLevel;
@@ -342,6 +342,38 @@ pub fn set_threads(state: &mut AppState, threads: Option<usize>) {
 /// `None` keeps the schema default (serial).
 pub fn set_processes(state: &mut AppState, processes: Option<u32>) {
     state.case.solver.processes = processes.map(|n| n.max(1));
+    state.dirty = true;
+    refresh_validation(state);
+}
+
+/// Sets `[solver] method` (`auto`, `direct`, `pcg`); `Auto` is stored as
+/// `None` so the default is omitted from the case file.
+pub fn set_solver_method(state: &mut AppState, method: Option<SolverMethod>) {
+    state.case.solver.method = match method.unwrap_or_default() {
+        SolverMethod::Auto => None,
+        other => Some(other),
+    };
+    state.dirty = true;
+    refresh_validation(state);
+}
+
+/// Sets `[solver] max_memory_mb`, clamped to ≥ 16 MiB (the validation floor).
+pub fn set_max_memory_mb(state: &mut AppState, max_memory_mb: Option<u64>) {
+    state.case.solver.max_memory_mb = max_memory_mb.map(|n| n.max(16));
+    state.dirty = true;
+    refresh_validation(state);
+}
+
+/// Sets `[solver] pcg_tolerance`, keeping only finite positive values.
+pub fn set_pcg_tolerance(state: &mut AppState, tolerance: Option<f64>) {
+    state.case.solver.pcg_tolerance = tolerance.filter(|t| t.is_finite() && *t > 0.0);
+    state.dirty = true;
+    refresh_validation(state);
+}
+
+/// Sets `[solver] pcg_max_iterations`, clamped to ≥ 1.
+pub fn set_pcg_max_iterations(state: &mut AppState, iterations: Option<u32>) {
+    state.case.solver.pcg_max_iterations = iterations.map(|n| n.max(1));
     state.dirty = true;
     refresh_validation(state);
 }
@@ -1702,6 +1734,86 @@ fn solver_section(ui: &mut Ui, state: &mut AppState, edited: &mut bool) {
                 "",
             );
             ui.end_row();
+
+            ui.label("method").on_hover_text(
+                "Linear solver for SPD FEM systems: auto (direct when the \
+                 estimated factor fits the memory budget, otherwise PCG), \
+                 direct (Cholesky), or pcg (Jacobi-preconditioned conjugate \
+                 gradient).",
+            );
+            let current = state.case.solver.method.unwrap_or_default();
+            if let Some(picked) = combo(
+                ui,
+                "fema_solver_method",
+                current,
+                &[
+                    (SolverMethod::Auto, "auto"),
+                    (SolverMethod::Direct, "direct"),
+                    (SolverMethod::Pcg, "pcg"),
+                ],
+            ) && picked != current
+            {
+                state.case.solver.method = match picked {
+                    SolverMethod::Auto => None,
+                    other => Some(other),
+                };
+                state.dirty = true;
+                *edited = true;
+            }
+            ui.end_row();
+
+            ui.label("max_memory_mb").on_hover_text(
+                "Upper bound for direct-factor working memory (MiB; empty = \
+                 automatic 70 % of available RAM).",
+            );
+            if optional_drag(
+                ui,
+                &mut state.case.solver.max_memory_mb,
+                1024,
+                SPEED_COUNT * 64.0,
+                "MiB",
+            ) {
+                state.case.solver.max_memory_mb =
+                    state.case.solver.max_memory_mb.map(|n| n.max(16));
+                state.dirty = true;
+                *edited = true;
+            }
+            ui.end_row();
+
+            ui.label("pcg_tolerance")
+                .on_hover_text("Relative residual tolerance for PCG (empty = 1e-8).");
+            if optional_drag(
+                ui,
+                &mut state.case.solver.pcg_tolerance,
+                1.0e-8,
+                SPEED_TOLERANCE,
+                "",
+            ) {
+                state.case.solver.pcg_tolerance = state
+                    .case
+                    .solver
+                    .pcg_tolerance
+                    .filter(|t| t.is_finite() && *t > 0.0);
+                state.dirty = true;
+                *edited = true;
+            }
+            ui.end_row();
+
+            ui.label("pcg_max_iterations")
+                .on_hover_text("Maximum PCG iterations (empty = 5000).");
+            if optional_drag(
+                ui,
+                &mut state.case.solver.pcg_max_iterations,
+                100,
+                SPEED_COUNT * 100.0,
+                "",
+            ) {
+                state.case.solver.pcg_max_iterations =
+                    state.case.solver.pcg_max_iterations.map(|n| n.max(1));
+                state.dirty = true;
+                *edited = true;
+            }
+            ui.end_row();
         });
 }
 
@@ -1850,6 +1962,35 @@ mod tests {
         // CFD: both entries again.
         let cfd = inapplicable_entries(&state.case, AnalysisKind::CfdIncompressibleSteady);
         assert_eq!(cfd.len(), 2, "{cfd:?}");
+    }
+
+    #[test]
+    fn solver_method_and_pcg_fields_round_trip_through_toml() {
+        let mut state = fixture_state();
+        set_solver_method(&mut state, Some(SolverMethod::Pcg));
+        set_max_memory_mb(&mut state, Some(2048));
+        set_pcg_tolerance(&mut state, Some(1.0e-9));
+        set_pcg_max_iterations(&mut state, Some(250));
+        assert_eq!(state.case.solver.method, Some(SolverMethod::Pcg));
+        assert_eq!(state.case.solver.max_memory_mb, Some(2048));
+        assert_eq!(state.case.solver.pcg_tolerance, Some(1.0e-9));
+        assert_eq!(state.case.solver.pcg_max_iterations, Some(250));
+
+        let text = state.case.to_toml_string().expect("serialize");
+        assert!(text.contains("method = \"pcg\""), "{text}");
+        let parsed = fema_core::case::Case::from_toml_str(&text).expect("parse");
+        assert_eq!(parsed.solver, state.case.solver);
+
+        // Auto is stored as None (default omitted); invalid values are
+        // clamped or ignored.
+        set_solver_method(&mut state, Some(SolverMethod::Auto));
+        assert_eq!(state.case.solver.method, None);
+        set_max_memory_mb(&mut state, Some(0));
+        assert_eq!(state.case.solver.max_memory_mb, Some(16));
+        set_pcg_tolerance(&mut state, Some(-1.0));
+        assert_eq!(state.case.solver.pcg_tolerance, None);
+        set_pcg_max_iterations(&mut state, Some(0));
+        assert_eq!(state.case.solver.pcg_max_iterations, Some(1));
     }
 
     #[test]
